@@ -43,6 +43,14 @@ class LoopsOutboxEnvelopeTest < ActiveSupport::TestCase
     assert_not_includes ready_ids, failed.id
   end
 
+  test "for_purpose filters by provenance purpose" do
+    profile = create_envelope
+    subscriptions = create_envelope(provenance: { "sync_source_type" => "self_service", "purpose" => "subscription_management" })
+
+    assert_equal [ profile.id ], LoopsOutboxEnvelope.for_email(@email).for_purpose("profile_update").pluck(:id)
+    assert_equal [ subscriptions.id ], LoopsOutboxEnvelope.for_email(@email).for_purpose("subscription_management").pluck(:id)
+  end
+
   test "record_failure! retries transient errors with backoff until MAX_ATTEMPTS then marks failed" do
     envelope = create_envelope
     now = Time.utc(2026, 12, 1, 12, 0, 0)

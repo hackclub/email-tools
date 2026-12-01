@@ -26,7 +26,7 @@ class LoopsBaselineReconcilerWorker
   DEFAULT_MIN_INTERVAL_HOURS = 24
   BASELINE_TTL_DAYS = 90
 
-  def perform(batch_size: nil, min_interval_hours: nil)
+  def perform(batch_size = nil, min_interval_hours = nil)
     limit = (batch_size || ENV.fetch("BASELINE_RECONCILER_BATCH_SIZE", DEFAULT_BATCH_SIZE)).to_i
     interval_hours = (min_interval_hours || ENV.fetch("BASELINE_RECONCILER_MIN_INTERVAL_HOURS", DEFAULT_MIN_INTERVAL_HOURS)).to_f
     return empty_summary if limit <= 0

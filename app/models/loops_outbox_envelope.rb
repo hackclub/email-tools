@@ -32,6 +32,7 @@ class LoopsOutboxEnvelope < ApplicationRecord
   SELF_SERVICE_SOURCE_TYPE = "self_service".freeze
 
   scope :self_service, -> { where("provenance->>'sync_source_type' = ?", SELF_SERVICE_SOURCE_TYPE) }
+  scope :for_purpose, ->(purpose) { where("provenance->>'purpose' = ?", purpose) }
 
   # Exponential backoff for 1-based attempt_count: 30s, 60s, 120s, 240s, 480s (capped at 30m)
   def self.backoff_for_attempt(attempt_count)

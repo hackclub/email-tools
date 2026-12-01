@@ -12,9 +12,6 @@ class LoopsDispatchWorker
   MAX_CONCURRENT = 10  # Matches LoopsService.rate_limit_rps
   SEMAPHORE_TTL = 3600  # 1 hour safety net for crashed jobs
 
-  # Advisory lock namespace for per-email locking (shared via LoopsWriteLock)
-  ADVISORY_LOCK_NAMESPACE = LoopsWriteLock::ADVISORY_LOCK_NAMESPACE
-
   BATCH_SIZE = 50  # Process up to 50 emails per run
 
   def perform

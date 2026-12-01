@@ -15,6 +15,7 @@ class SubscriptionsController < ApplicationController
   before_action :require_authenticated_session
 
   NEW_CONTACT_SOURCE = "Email Tools Self-Service".freeze
+  PURPOSE = "subscription_management".freeze
 
   def edit
     @email = current_authenticated_email
@@ -81,7 +82,7 @@ class SubscriptionsController < ApplicationController
       payload: payload,
       provenance: {
         sync_source_type: LoopsOutboxEnvelope::SELF_SERVICE_SOURCE_TYPE,
-        purpose: "subscription_management",
+        purpose: PURPOSE,
         initiated_by: "user",
         page: "subscriptions",
         authenticated_email: email,
@@ -139,7 +140,7 @@ class SubscriptionsController < ApplicationController
     LoopsOutboxEnvelope.queued
                        .self_service
                        .for_email(email_normalized)
-                       .where("provenance->>'purpose' = ?", "subscription_management")
+                       .for_purpose(PURPOSE)
                        .order(:created_at)
                        .to_a
   end
@@ -177,7 +178,7 @@ class SubscriptionsController < ApplicationController
   # every audited change (from this page or from Hack Club's syncs)
   def change_log(email_normalized)
     entries = LoopsOutboxEnvelope.self_service.for_email(email_normalized)
-      .where("provenance->>'purpose' = ?", "subscription_management")
+      .for_purpose(PURPOSE)
       .where(status: [ :queued, :failed ])
       .order(created_at: :desc).limit(CHANGE_LOG_LIMIT)
       .map { |envelope| { at: envelope.created_at, status: envelope.status, text: describe_envelope(envelope), self_service: true } }

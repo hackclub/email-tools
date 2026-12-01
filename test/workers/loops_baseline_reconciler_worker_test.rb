@@ -90,7 +90,7 @@ class LoopsBaselineReconcilerWorkerTest < ActiveSupport::TestCase
 
     find_calls = []
     with_stub(LoopsService, :find_contact, ->(email:) { find_calls << email; [ live_contact ] }) do
-      summary = @worker.perform(batch_size: 5, min_interval_hours: 24)
+      summary = @worker.perform(5, 24)
 
       assert_equal 1, summary[:checked]
       assert_equal 1, summary[:drifted_contacts]
@@ -135,7 +135,7 @@ class LoopsBaselineReconcilerWorkerTest < ActiveSupport::TestCase
       original_try_with_lock.call(email, &block)
     }) do
       with_stub(LoopsService, :find_contact, ->(email:) { checked << email; [ { "email" => email, "subscribed" => true } ] }) do
-        summary = @worker.perform(batch_size: 10, min_interval_hours: 24)
+        summary = @worker.perform(10, 24)
 
         assert_equal 1, summary[:checked]
         assert_equal 1, summary[:skipped_locked]
@@ -153,7 +153,7 @@ class LoopsBaselineReconcilerWorkerTest < ActiveSupport::TestCase
     create_baseline(email, "subscribed", true)
 
     with_stub(LoopsService, :find_contact, ->(email:) { [] }) do
-      summary = @worker.perform(batch_size: 5, min_interval_hours: 24)
+      summary = @worker.perform(5, 24)
 
       assert_equal 1, summary[:checked]
       assert_equal 1, summary[:missing_contacts]
@@ -174,7 +174,7 @@ class LoopsBaselineReconcilerWorkerTest < ActiveSupport::TestCase
       raise LoopsService::RateLimitError, "Rate limit exceeded" if calls == 2
       [ { "email" => email, "subscribed" => true } ]
     }) do
-      summary = @worker.perform(batch_size: 5, min_interval_hours: 24)
+      summary = @worker.perform(5, 24)
 
       assert_equal 1, summary[:checked]
       assert_equal true, summary[:rate_limited]
@@ -190,7 +190,7 @@ class LoopsBaselineReconcilerWorkerTest < ActiveSupport::TestCase
       raise LoopsService::ApiError.new(500, '{"message":"boom"}') if email == "a@example.com"
       [ { "email" => email, "subscribed" => true } ]
     }) do
-      summary = @worker.perform(batch_size: 5, min_interval_hours: 24)
+      summary = @worker.perform(5, 24)
 
       assert_equal 1, summary[:checked]
       assert_equal 1, summary[:errors]

@@ -76,10 +76,6 @@ class LoopsFailureClassifier
       classify_message(class_name, message)
     end
 
-    def transient?(error)
-      classify(error)[:transient]
-    end
-
     private
 
     def transient_exception_class?(error)

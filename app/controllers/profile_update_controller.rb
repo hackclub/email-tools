@@ -185,7 +185,7 @@ class ProfileUpdateController < ApplicationController
     LoopsOutboxEnvelope.queued
                        .self_service
                        .for_email(email_normalized)
-                       .where("provenance->>'purpose' = ?", PURPOSE)
+                       .for_purpose(PURPOSE)
                        .order(:created_at)
                        .to_a
   end
