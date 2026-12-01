@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_01_000000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_01_010000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
   enable_extension "pg_trgm"
@@ -96,11 +96,13 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_01_000000) do
     t.string "email_normalized", null: false
     t.datetime "expires_at"
     t.string "field_name", null: false
+    t.datetime "last_reconciled_at"
     t.datetime "last_sent_at"
     t.jsonb "last_sent_value"
     t.datetime "updated_at", null: false
     t.index ["email_normalized", "field_name"], name: "index_loops_field_baselines_on_email_normalized_and_field_name", unique: true
     t.index ["expires_at"], name: "index_loops_field_baselines_on_expires_at"
+    t.index ["last_reconciled_at", "email_normalized"], name: "idx_loops_field_baselines_reconciliation"
   end
 
   create_table "loops_list_subscriptions", force: :cascade do |t|

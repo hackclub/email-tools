@@ -18,6 +18,10 @@ queues:
     every: ["10s"]
     class: "LoopsDispatchWorker"
     queue: default
+  loops_baseline_reconciler:
+    every: ["5m"]
+    class: "LoopsBaselineReconcilerWorker"
+    queue: default
   prune_loops_field_baselines:
     every: ["1d"]
     class: "PruneLoopsFieldBaselinesWorker"
