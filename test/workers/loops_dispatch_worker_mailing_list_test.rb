@@ -121,8 +121,11 @@ class LoopsDispatchWorkerMailingListTest < ActiveSupport::TestCase
   end
 
   test "validates list IDs against catalog and stores warnings" do
-    # Create valid list in catalog
+    # Create valid list in catalog (and return it when ensure_catalog_has_lists refreshes)
     LoopsList.create!(loops_list_id: "valid_list", name: "Valid List")
+    LoopsService.define_singleton_method(:list_mailing_lists) do
+      [ { "id" => "valid_list", "name" => "Valid List", "description" => nil, "isPublic" => true } ]
+    end
 
     sent_payload = nil
     LoopsService.define_singleton_method(:update_contact) do |email:, **kwargs|

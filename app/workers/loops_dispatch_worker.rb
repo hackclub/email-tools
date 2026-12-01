@@ -12,8 +12,8 @@ class LoopsDispatchWorker
   MAX_CONCURRENT = 10  # Matches LoopsService.rate_limit_rps
   SEMAPHORE_TTL = 3600  # 1 hour safety net for crashed jobs
 
-  # Advisory lock namespace for per-email locking (same as PrepareLoopsFieldsForOutboxJob)
-  ADVISORY_LOCK_NAMESPACE = 0x504C4600  # ASCII: "PLF" (PrepareLoopsFields)
+  # Advisory lock namespace for per-email locking (shared via LoopsWriteLock)
+  ADVISORY_LOCK_NAMESPACE = LoopsWriteLock::ADVISORY_LOCK_NAMESPACE
 
   BATCH_SIZE = 50  # Process up to 50 emails per run
 
@@ -25,26 +25,27 @@ class LoopsDispatchWorker
     end
 
     begin
-      # Batch envelopes by email using FOR UPDATE SKIP LOCKED for concurrent workers
+      # Batch queued envelopes by email; per-email concurrency is coordinated by
+      # LoopsWriteLock inside process_email.
       processed_count = 0
+      skipped_emails = Set.new
 
       loop do
-        # Get a batch of queued envelopes (skip locked to allow concurrent workers)
-        # Lock the envelopes themselves, then group by email
-        envelopes = LoopsOutboxEnvelope.queued
-                                       .order(:created_at)
-                                       .limit(BATCH_SIZE)
-                                       .lock("FOR UPDATE SKIP LOCKED")
-                                       .to_a
+        scope = LoopsOutboxEnvelope.queued
+        scope = scope.where.not(email_normalized: skipped_emails.to_a) if skipped_emails.any?
+        envelopes = scope.order(:created_at).limit(BATCH_SIZE).to_a
 
         break if envelopes.empty?
 
         # Group by email and process each email
         envelopes_by_email = envelopes.group_by(&:email_normalized)
 
-        envelopes_by_email.each do |email_normalized, email_envelopes|
-          process_email(email_normalized)
-          processed_count += 1
+        envelopes_by_email.each do |email_normalized, _email_envelopes|
+          if process_email(email_normalized)
+            processed_count += 1
+          else
+            skipped_emails << email_normalized
+          end
         end
       end
 
@@ -115,19 +116,8 @@ class LoopsDispatchWorker
   attr_accessor :semaphore_jid
 
   def process_email(email_normalized)
-    # Acquire per-email advisory lock
-    ActiveRecord::Base.connection_pool.with_connection do |connection|
-      lock_key = email_to_lock_key(email_normalized)
-      result = connection.execute(
-        "SELECT pg_try_advisory_lock(#{lock_key})"
-      )
-
-      lock_acquired = result.first["pg_try_advisory_lock"]
-      unless lock_acquired
-        Rails.logger.debug("LoopsDispatchWorker: Skipping #{email_normalized} - already processing")
-        return
-      end
-
+    # Acquire per-email advisory lock (shared with MassUnsubscribeJob via LoopsWriteLock)
+    acquired = LoopsWriteLock.try_with_lock(email_normalized) do
       begin
         # Load all queued envelopes for this email
         envelopes = LoopsOutboxEnvelope.queued
@@ -135,16 +125,16 @@ class LoopsDispatchWorker
                                        .order(:created_at)
                                        .to_a
 
-        return if envelopes.empty?
+        return true if envelopes.empty?
 
-        # Self-service envelopes (a person changing their own subscriptions) are
+        # Self-service envelopes (a person changing their own subscriptions or profile) are
         # explicit intent, so each is sent on its own and skips the sync
         # pipeline's idempotence filter, letting people rejoin lists they left
         self_service_envelopes, envelopes = envelopes.partition(&:self_service?)
         self_service_envelopes.each do |envelope|
           dispatch_self_service_envelope(email_normalized, envelope)
         end
-        return if envelopes.empty?
+        return true if envelopes.empty?
 
         # Determine sync_source for this email batch
         sync_source = envelopes.first&.sync_source || SyncSource.find_by(id: envelopes.first&.provenance&.dig("sync_source_id"))
@@ -172,7 +162,7 @@ class LoopsDispatchWorker
           end
           if e.status_code.between?(400, 499)
             Rails.logger.warn("LoopsDispatchWorker: Permanent preflight error (HTTP #{e.status_code}) for #{email_normalized}, not retrying: #{e.message}")
-            return
+            return true
           end
 
           raise
@@ -190,7 +180,7 @@ class LoopsDispatchWorker
         if filtered_payload.empty?
           # Nothing to send - mark all as ignored_noop
           envelopes.each { |e| e.update!(status: :ignored_noop) }
-          return
+          return true
         end
 
         # Apply strategies and prepare payload for Loops API
@@ -199,7 +189,7 @@ class LoopsDispatchWorker
         if loops_payload.empty?
           # All fields filtered out by strategy (:upsert skipping nil values)
           envelopes.each { |e| e.update!(status: :ignored_noop) }
-          return
+          return true
         end
 
         # Call LoopsService.update_contact (rate limiting handled internally)
@@ -270,7 +260,7 @@ class LoopsDispatchWorker
           # 429 rate limits are already handled internally by LoopsService
           if e.is_a?(LoopsService::ApiError) && e.status_code.between?(400, 499)
             Rails.logger.warn("LoopsDispatchWorker: Permanent API error (HTTP #{e.status_code}) for #{email_normalized}, not retrying: #{e.message}")
-            return
+            return true
           end
 
           raise
@@ -525,27 +515,29 @@ class LoopsDispatchWorker
         end
         if e.is_a?(LoopsService::ApiError) && e.status_code.between?(400, 499)
           Rails.logger.warn("LoopsDispatchWorker: Permanent error (HTTP #{e.status_code}) for #{email_normalized}, not retrying: #{e.message}")
-          return
+          return true
         end
 
         raise
-      ensure
-        # Always release the lock
-        connection.execute(
-          "SELECT pg_advisory_unlock(#{lock_key})"
-        )
       end
     end
+
+    Rails.logger.debug("LoopsDispatchWorker: Skipping #{email_normalized} - already processing") unless acquired
+    acquired
   end
 
   # Send one self-service envelope. Payload fields:
   # - "subscribed": { value: true/false }
   # - "mailingLists": { value: { list_id => true/false } }
   # - "source", "userGroup": only applied if the contact doesn't exist yet
+  # - any other contact field (e.g. profile fields from /profile/edit):
+  #   { value: ..., strategy: "upsert" | "override" }
   # Diffs against the contact's live Loops state, sends only what changed, and
   # after Loops confirms writes baselines, list subscriptions and one audit row
   # per changed field. Errors mark the envelope failed without touching the
   # email's other envelopes.
+  SELF_SERVICE_SPECIAL_FIELDS = %w[subscribed source userGroup mailingLists].freeze
+
   def dispatch_self_service_envelope(email_normalized, envelope)
     contact = LoopsService.find_contact(email: email_normalized).first
     desired = envelope.payload
@@ -600,6 +592,21 @@ class LoopsDispatchWorker
                      strategy: wanted ? "subscribe" : "unsubscribe", list: known[list_id] }
       end
       loops_payload["mailingLists"] = list_changes if list_changes.any?
+    end
+
+    desired.each do |field_name, field_data|
+      next if SELF_SERVICE_SPECIAL_FIELDS.include?(field_name)
+      next unless field_data.is_a?(Hash)
+
+      wanted = field_data["value"]
+      strategy = (field_data["strategy"] || "upsert").to_s
+      next if strategy == "upsert" && wanted.nil?
+
+      current = contact&.dig(field_name)
+      next if (current || "").to_s.strip == (wanted || "").to_s.strip
+
+      loops_payload[field_name] = wanted
+      changes << { field_name: field_name, former: current, new: wanted, strategy: strategy }
     end
 
     if loops_payload.empty?
@@ -671,15 +678,6 @@ class LoopsDispatchWorker
       ),
       updated_at: Time.current
     )
-  end
-
-  # Hash email to integer for advisory lock (same as PrepareLoopsFieldsForOutboxJob)
-  def email_to_lock_key(email)
-    # Combine namespace and email hash into single bigint
-    # Use first 8 bytes of SHA256 hash as integer, combine with namespace
-    hash_int = Digest::SHA256.hexdigest(email)[0..15].to_i(16)
-    # Combine namespace (upper 32 bits) and hash (lower 32 bits)
-    (ADVISORY_LOCK_NAMESPACE.to_i << 32) | (hash_int & 0xFFFFFFFF)
   end
 
   # Merge multiple envelopes: combine payloads, latest modified_at wins per field

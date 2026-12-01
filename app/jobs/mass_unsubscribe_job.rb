@@ -62,7 +62,9 @@ class MassUnsubscribeJob
         batch_responses = []
         merged_fields.each_slice(50).with_index do |batch, index|
           batch_hash = batch.to_h
-          batch_response = LoopsService.update_contact(email: main_email, **batch_hash)
+          batch_response = LoopsWriteLock.with_lock(main_email) do
+            LoopsService.update_contact(email: main_email, **batch_hash)
+          end
 
           unless batch_response && batch_response["success"] == true
             error_msg = "Failed to update main contact #{main_email} profile fields in batch #{index + 1}"
@@ -91,7 +93,9 @@ class MassUnsubscribeJob
       else
         # Only update if there are profile fields to update
         if merged_fields.any?
-          update_response = LoopsService.update_contact(email: main_email, **merged_fields)
+          update_response = LoopsWriteLock.with_lock(main_email) do
+            LoopsService.update_contact(email: main_email, **merged_fields)
+          end
         else
           # No profile fields to update, create a dummy response for audit logs
           update_response = { "success" => true, "id" => SecureRandom.uuid }
@@ -118,7 +122,9 @@ class MassUnsubscribeJob
           subscribed_lists.to_a.each_slice(10).with_index do |batch, index|
             # Convert array of [key, value] pairs back to hash
             batch_hash = { "mailingLists" => batch.to_h }
-            batch_response = LoopsService.update_contact(email: main_email, **batch_hash)
+            batch_response = LoopsWriteLock.with_lock(main_email) do
+              LoopsService.update_contact(email: main_email, **batch_hash)
+            end
 
             unless batch_response && batch_response["success"] == true
               error_msg = "Failed to update main contact #{main_email} mailing lists in batch #{index + 1}"
@@ -215,7 +221,9 @@ class MassUnsubscribeJob
           next
         end
 
-        unsubscribe_response = LoopsService.update_contact(email: alt, subscribed: false)
+        unsubscribe_response = LoopsWriteLock.with_lock(alt) do
+          LoopsService.update_contact(email: alt, subscribed: false)
+        end
 
         unless unsubscribe_response && unsubscribe_response["success"] == true
           error_msg = "Failed to unsubscribe #{alt}"

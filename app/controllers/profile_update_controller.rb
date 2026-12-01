@@ -1,5 +1,8 @@
-require "securerandom"
-
+# Self-service profile editing (requires OTP auth, NOT admin auth).
+#
+# Changes go through the Loops outbox (LoopsOutboxEnvelope -> LoopsDispatchWorker)
+# like every other Loops write, so they get the same per-email locking, rate
+# limiting, baselines and LoopsContactChangeAudit rows (is_self_service = true).
 class ProfileUpdateController < ApplicationController
   skip_before_action :authenticate_admin
   before_action :require_authenticated_session
@@ -8,17 +11,25 @@ class ProfileUpdateController < ApplicationController
 
   REQUIRED_ADDRESS_FIELDS = %w[addressLine1 addressCity addressState addressZipCode addressCountry].freeze
 
+  PURPOSE = "profile_update".freeze
+
   def edit
     @email = current_authenticated_email
-    @profile = fetch_current_profile(@email)
+    email_normalized = EmailNormalizer.normalize(@email)
+    @pending = pending_envelopes(email_normalized)
+    @profile = effective_profile(fetch_current_profile(@email), @pending)
   rescue => e
     Rails.logger.error("ProfileUpdateController#edit error: #{e.class} - #{e.message}")
     flash[:error] = "Failed to load profile. Please try again."
     redirect_to root_path
   end
 
+  # Queues the change in the Loops outbox, the same pipeline the Airtable sync
+  # and /subscriptions use. LoopsDispatchWorker sends it and writes the audit
+  # log once Loops confirms; the page shows pending changes until then.
   def update
     email = current_authenticated_email
+    email_normalized = EmailNormalizer.normalize(email)
     profile_params = params.permit(*PROFILE_FIELDS)
 
     # Recombine birthday fields if any are present
@@ -28,8 +39,9 @@ class ProfileUpdateController < ApplicationController
       day: profile_params["birthdayDay"]
     }
 
-    # Get current profile to compare what changed
-    current_profile = fetch_current_profile(email)
+    # Get effective profile (live Loops profile + any queued profile updates) to compare what changed
+    pending = pending_envelopes(email_normalized)
+    current_profile = effective_profile(fetch_current_profile(email), pending)
 
     # Check if birthday fields have changed from current values
     current_birthday = {
@@ -129,50 +141,35 @@ class ProfileUpdateController < ApplicationController
     end
 
     begin
-      # Update via LoopsService
-      response = LoopsService.update_contact(email: email, **fields_to_update)
-
-      unless response && response["success"] == true
-        flash[:error] = "Failed to update profile"
-        redirect_to profile_edit_path
-        return
+      now = Time.current.iso8601
+      payload = fields_to_update.transform_values do |new_value|
+        {
+          value: new_value,
+          strategy: new_value.nil? ? :override : :upsert,
+          modified_at: now
+        }
       end
 
-      # Create audit log entries for each updated field
-      request_id = response["id"] || SecureRandom.uuid
+      LoopsOutboxEnvelope.create!(
+        email_normalized: email_normalized,
+        payload: payload,
+        provenance: {
+          sync_source_type: LoopsOutboxEnvelope::SELF_SERVICE_SOURCE_TYPE,
+          purpose: PURPOSE,
+          initiated_by: "user",
+          page: "profile_edit",
+          authenticated_email: email,
+          observed: current_profile.slice(*fields_to_update.keys),
+          request: {
+            ip: request.remote_ip,
+            user_agent: request.user_agent.to_s.first(500),
+            requested_at: now
+          }
+        },
+        status: :queued
+      )
 
-      fields_to_update.each do |field_name, new_value|
-        former_value = current_profile[field_name] if current_profile.is_a?(Hash)
-
-        # Get baseline for former value if not in current profile
-        baseline = LoopsFieldBaseline.find_or_create_baseline(
-          email_normalized: email,
-          field_name: field_name
-        )
-        former_loops_value = baseline.last_sent_value || former_value
-
-        # Create audit log entry
-        LoopsContactChangeAudit.create!(
-          occurred_at: Time.current,
-          email_normalized: email,
-          field_name: field_name,
-          former_loops_value: former_loops_value,
-          new_loops_value: new_value,
-          strategy: "upsert",
-          sync_source_id: nil,
-          is_self_service: true,
-          provenance: {
-            purpose: "profile_update",
-            initiated_by: "user"
-          },
-          request_id: request_id
-        )
-
-        # Update baseline
-        baseline.update_sent_value(value: new_value, expires_in_days: 90)
-      end
-
-      flash[:notice] = "Profile updated successfully!"
+      flash[:notice] = "Your profile changes are saved. They take effect within a minute."
       redirect_to profile_edit_path
     rescue => e
       Rails.logger.error("ProfileUpdateController#update error: #{e.class} - #{e.message}")
@@ -183,28 +180,57 @@ class ProfileUpdateController < ApplicationController
 
   private
 
+  # Self-service profile changes still waiting for LoopsDispatchWorker, oldest first
+  def pending_envelopes(email_normalized)
+    LoopsOutboxEnvelope.queued
+                       .self_service
+                       .for_email(email_normalized)
+                       .where("provenance->>'purpose' = ?", PURPOSE)
+                       .order(:created_at)
+                       .to_a
+  end
+
+  # Profile as it will be once pending profile envelopes are sent
+  def effective_profile(profile, pending)
+    effective = profile.dup
+    pending.each do |envelope|
+      envelope.payload.each do |field_name, field_data|
+        next unless field_data.is_a?(Hash)
+
+        value = field_data["value"]
+        if field_name == "birthday" && value.present?
+          year, month, day = parse_birthday_components(value)
+          effective["birthdayYear"] = year
+          effective["birthdayMonth"] = month
+          effective["birthdayDay"] = day
+        else
+          effective[field_name] = value
+        end
+      end
+    end
+    effective
+  end
+
+  def parse_birthday_components(birthday_str)
+    parsed_date = Time.parse(birthday_str)
+    [ parsed_date.year.to_s, parsed_date.month.to_s, parsed_date.day.to_s ]
+  rescue => e
+    Rails.logger.warn("Failed to parse birthday: #{birthday_str} - #{e.message}")
+    [ nil, nil, nil ]
+  end
+
   def fetch_current_profile(email)
     contacts = LoopsService.find_contact(email: email)
     return {} if contacts.empty?
 
     contact = contacts.first
 
-    # Parse birthday from ISO8601 string to extract year, month, day for placeholders
-    birthday_year = nil
-    birthday_month = nil
-    birthday_day = nil
-
-    if contact["birthday"].present?
-      begin
-        # Parse ISO8601 string and extract date components
-        parsed_date = Time.parse(contact["birthday"])
-        birthday_year = parsed_date.year.to_s
-        birthday_month = parsed_date.month.to_s  # No padding for placeholder
-        birthday_day = parsed_date.day.to_s  # No padding for placeholder
-      rescue => e
-        Rails.logger.warn("Failed to parse birthday: #{contact['birthday']} - #{e.message}")
+    birthday_year, birthday_month, birthday_day =
+      if contact["birthday"].present?
+        parse_birthday_components(contact["birthday"])
+      else
+        [ nil, nil, nil ]
       end
-    end
 
     {
       "firstName" => contact["firstName"],

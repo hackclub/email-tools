@@ -136,7 +136,12 @@ class SubscriptionsController < ApplicationController
 
   # Self-service changes still waiting for LoopsDispatchWorker, oldest first
   def pending_envelopes(email_normalized)
-    LoopsOutboxEnvelope.queued.self_service.for_email(email_normalized).order(:created_at).to_a
+    LoopsOutboxEnvelope.queued
+                       .self_service
+                       .for_email(email_normalized)
+                       .where("provenance->>'purpose' = ?", "subscription_management")
+                       .order(:created_at)
+                       .to_a
   end
 
   # Subscribed state as it will be once pending changes are sent
@@ -172,6 +177,7 @@ class SubscriptionsController < ApplicationController
   # every audited change (from this page or from Hack Club's syncs)
   def change_log(email_normalized)
     entries = LoopsOutboxEnvelope.self_service.for_email(email_normalized)
+      .where("provenance->>'purpose' = ?", "subscription_management")
       .where(status: [ :queued, :failed ])
       .order(created_at: :desc).limit(CHANGE_LOG_LIMIT)
       .map { |envelope| { at: envelope.created_at, status: envelope.status, text: describe_envelope(envelope), self_service: true } }

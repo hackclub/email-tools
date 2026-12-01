@@ -9,10 +9,14 @@ class MassUnsubscribeJobTest < ActiveSupport::TestCase
 
     # Clean up audit logs
     LoopsContactChangeAudit.where(email_normalized: [ @main_email_normalized ] + @alt_emails.map { |e| EmailNormalizer.normalize(e) }).delete_all
+
+    @original_transactional_id = ENV["LOOPS_ALT_UNSUBSCRIBE_RESULTS_TRANSACTIONAL_ID"]
+    ENV["LOOPS_ALT_UNSUBSCRIBE_RESULTS_TRANSACTIONAL_ID"] ||= "test_alt_unsubscribe_results_id"
   end
 
   def teardown
     LoopsContactChangeAudit.where(email_normalized: [ @main_email_normalized ] + @alt_emails.map { |e| EmailNormalizer.normalize(e) }).delete_all
+    ENV["LOOPS_ALT_UNSUBSCRIBE_RESULTS_TRANSACTIONAL_ID"] = @original_transactional_id
   end
 
   test "performs full merge and unsubscribe flow successfully" do
@@ -436,5 +440,67 @@ class MassUnsubscribeJobTest < ActiveSupport::TestCase
         end
       end
     end
+  end
+
+  test "acquires LoopsWriteLock around every update_contact call for main and alt emails" do
+    main_contact = { "email" => @main_email, "firstName" => "John" }
+    merged_fields = {
+      "firstName" => "Zach",
+      "mailingLists" => { "list1" => true }
+    }
+
+    locked_emails = []
+    original_with_lock = LoopsWriteLock.method(:with_lock)
+    LoopsWriteLock.define_singleton_method(:with_lock) do |email, **kwargs, &block|
+      locked_emails << email
+      original_with_lock.call(email, **kwargs, &block)
+    end
+
+    begin
+      LoopsService.stub(:send_transactional_email, ->(*_args) { { "success" => true } }) do
+        LoopsService.stub(:find_contact, ->(email:) { [ main_contact ] }) do
+          Ai::ContactMergerService.stub(:call, merged_fields) do
+            LoopsService.stub(:update_contact, ->(**_args) { { "success" => true, "id" => "test_id" } }) do
+              MassUnsubscribeJob.new.perform(@main_email, @alt_emails)
+            end
+          end
+        end
+      end
+    ensure
+      LoopsWriteLock.define_singleton_method(:with_lock, original_with_lock)
+    end
+
+    # main_email locked once for profile fields + once for mailingLists batch, plus once per alt email
+    assert_equal [ @main_email, @main_email, @alt_emails[0], @alt_emails[1] ], locked_emails
+  end
+
+  test "acquires LoopsWriteLock around every >50-field profile batch update" do
+    main_contact = { "email" => @main_email }
+    merged_fields = {}
+    60.times { |i| merged_fields["field#{i}"] = "value#{i}" }
+
+    locked_emails = []
+    original_with_lock = LoopsWriteLock.method(:with_lock)
+    LoopsWriteLock.define_singleton_method(:with_lock) do |email, **kwargs, &block|
+      locked_emails << email
+      original_with_lock.call(email, **kwargs, &block)
+    end
+
+    begin
+      LoopsService.stub(:send_transactional_email, ->(*_args) { { "success" => true } }) do
+        LoopsService.stub(:find_contact, ->(email:) { [ main_contact ] }) do
+          Ai::ContactMergerService.stub(:call, merged_fields) do
+            LoopsService.stub(:update_contact, ->(**_args) { { "success" => true, "id" => "test_id" } }) do
+              MassUnsubscribeJob.new.perform(@main_email, @alt_emails)
+            end
+          end
+        end
+      end
+    ensure
+      LoopsWriteLock.define_singleton_method(:with_lock, original_with_lock)
+    end
+
+    # 2 profile batches for main_email + 2 alt unsubscribes
+    assert_equal [ @main_email, @main_email, @alt_emails[0], @alt_emails[1] ], locked_emails
   end
 end

@@ -1266,6 +1266,50 @@ class LoopsDispatchWorkerTest < ActiveSupport::TestCase
     end
   end
 
+  test "perform skips emails locked by LoopsWriteLock without spinning and processes unlocked emails" do
+    locked_email = "locked@example.com"
+    unlocked_email = "unlocked@example.com"
+
+    locked_envelope = LoopsOutboxEnvelope.create!(
+      email_normalized: locked_email,
+      payload: { "firstName" => { value: "Locked", strategy: :upsert, modified_at: Time.current.iso8601 } },
+      provenance: { sync_source_type: LoopsOutboxEnvelope::SELF_SERVICE_SOURCE_TYPE, purpose: "profile_update" },
+      status: :queued
+    )
+    unlocked_envelope = LoopsOutboxEnvelope.create!(
+      email_normalized: unlocked_email,
+      payload: { "firstName" => { value: "Unlocked", strategy: :upsert, modified_at: Time.current.iso8601 } },
+      provenance: { sync_source_type: LoopsOutboxEnvelope::SELF_SERVICE_SOURCE_TYPE, purpose: "profile_update" },
+      status: :queued
+    )
+
+    updated_emails = []
+    original_try_with_lock = LoopsWriteLock.method(:try_with_lock)
+    LoopsWriteLock.define_singleton_method(:try_with_lock) do |email, &block|
+      next false if email == locked_email
+      original_try_with_lock.call(email, &block)
+    end
+
+    begin
+      LoopsService.stub(:find_contact, ->(email:) { [ { "email" => email, "firstName" => "Old" } ] }) do
+        LoopsService.stub(:update_contact, ->(email:, **_kwargs) {
+          updated_emails << email
+          { "success" => true, "id" => "req_unlock" }
+        }) do
+          worker = LoopsDispatchWorker.new
+          processed = worker.perform
+          assert_equal 1, processed
+        end
+      end
+    ensure
+      LoopsWriteLock.define_singleton_method(:try_with_lock, original_try_with_lock)
+    end
+
+    assert_equal [ unlocked_email ], updated_emails
+    assert locked_envelope.reload.queued?, "Locked email envelope should remain queued"
+    assert unlocked_envelope.reload.sent?, "Unlocked email envelope should be sent"
+  end
+
   private
 
   # Helper to ensure worker can acquire semaphore for testing

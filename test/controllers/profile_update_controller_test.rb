@@ -10,10 +10,7 @@ class ProfileUpdateControllerTest < ActionDispatch::IntegrationTest
     # Clear rate limits before each test
     REDIS_FOR_RATE_LIMITING.del("rate:otp:#{@email_normalized}")
 
-    # Clean up any existing data
-    OtpVerification.where(email_normalized: @email_normalized).delete_all
-    AuthenticatedSession.where(email_normalized: @email_normalized).delete_all
-    LoopsContactChangeAudit.where(email_normalized: @email_normalized).delete_all
+    cleanup
 
     # Mock LoopsService responses
     @mock_contact = {
@@ -36,27 +33,19 @@ class ProfileUpdateControllerTest < ActionDispatch::IntegrationTest
     ENV["LOOPS_OTP_TRANSACTIONAL_ID"] = "test_transactional_id"
   end
 
-  # HTTP client stub that mimics LoopsService HTTPX client
-  class SimpleHttpResponse
-    def initialize(status:, body:)
-      @status = status
-      @body = body
-    end
-    def error
-      nil
-    end
-    def status
-      @status
-    end
-    def body
-      @body
-    end
-    def headers
-      {}
-    end
-    def json
-      JSON.parse(@body)
-    end
+  def teardown
+    REDIS_FOR_RATE_LIMITING.del("rate:otp:#{@email_normalized}")
+    cleanup
+
+    ENV["LOOPS_OTP_TRANSACTIONAL_ID"] = @original_transactional_id if @original_transactional_id
+  end
+
+  def cleanup
+    OtpVerification.where(email_normalized: @email_normalized).delete_all
+    AuthenticatedSession.where(email_normalized: @email_normalized).delete_all
+    LoopsContactChangeAudit.where(email_normalized: @email_normalized).delete_all
+    LoopsOutboxEnvelope.where(email_normalized: @email_normalized).delete_all
+    LoopsFieldBaseline.where(email_normalized: @email_normalized).delete_all
   end
 
   def with_singleton_method_stub(object, method_name, replacement)
@@ -75,109 +64,42 @@ class ProfileUpdateControllerTest < ActionDispatch::IntegrationTest
     object.define_singleton_method(method_name, original)
   end
 
-  def with_loops_http_stub
-    contact_body = JSON.generate([ @mock_contact ])
-    update_body = JSON.generate(@mock_update_response)
-
-    http_client = Object.new
-    http_client.define_singleton_method(:get) do |url|
-      SimpleHttpResponse.new(status: 200, body: contact_body)
-    end
-    http_client.define_singleton_method(:put) do |url, json:|
-      SimpleHttpResponse.new(status: 200, body: update_body)
-    end
-
-    with_singleton_method_stub(LoopsService, :http_client, http_client) do
-      yield
-    end
-  end
-
-  # Capture payload sent to LoopsService.update_contact
-  def with_capture_update
-    original = LoopsService.method(:update_contact)
+  def with_loops(contact = @mock_contact)
     captured = []
-    LoopsService.define_singleton_method(:update_contact) do |email:, **kwargs|
-      captured << { email: email, payload: kwargs }
-      { "success" => true, "id" => "test_id_123" }
-    end
-    begin
-      yield captured
-    ensure
-      LoopsService.define_singleton_method(:update_contact, original)
-    end
-  end
-
-  # Stub out baseline/audit side effects to avoid exceptions in integration tests
-  def silence_audit_side_effects
-    original_baseline = LoopsFieldBaseline.method(:find_or_create_baseline)
-    original_audit_create = LoopsContactChangeAudit.method(:create!)
-
-    LoopsFieldBaseline.define_singleton_method(:find_or_create_baseline) do |email_normalized:, field_name:|
-      obj = Object.new
-      obj.define_singleton_method(:last_sent_value) { nil }
-      obj.define_singleton_method(:update_sent_value) { |value:, expires_in_days:| true }
-      obj
-    end
-
-    LoopsContactChangeAudit.define_singleton_method(:create!) do |**kwargs|
-      true
-    end
-
-    begin
-      yield
-    ensure
-      LoopsFieldBaseline.define_singleton_method(:find_or_create_baseline, original_baseline)
-      LoopsContactChangeAudit.define_singleton_method(:create!, original_audit_create)
+    find = ->(**_args) { contact ? [ contact ] : [] }
+    update = ->(email:, **payload) {
+      captured << { email: email, payload: payload }
+      @mock_update_response.dup
+    }
+    with_singleton_method_stub(LoopsService, :find_contact, find) do
+      with_singleton_method_stub(LoopsService, :update_contact, update) do
+        yield captured
+      end
     end
   end
 
-  def teardown
-    REDIS_FOR_RATE_LIMITING.del("rate:otp:#{@email_normalized}")
-    OtpVerification.where(email_normalized: @email_normalized).delete_all
-    AuthenticatedSession.where(email_normalized: @email_normalized).delete_all
-    LoopsContactChangeAudit.where(email_normalized: @email_normalized).delete_all
+  # Runs the outbox dispatcher for this email, as LoopsDispatchWorker does every 10s
+  def dispatch!
+    LoopsDispatchWorker.new.send(:process_email, @email_normalized)
+  end
 
-    ENV["LOOPS_OTP_TRANSACTIONAL_ID"] = @original_transactional_id if @original_transactional_id
+  def last_envelope
+    LoopsOutboxEnvelope.where(email_normalized: @email_normalized).order(:created_at).last
   end
 
   # Helper to authenticate and set up session
   def authenticate_user
-    # Generate OTP code first
     code = AuthenticationService.generate_otp(@email)
 
-    # Request OTP (sets session[:otp_email])
-    with_singleton_method_stub(LoopsService, :send_transactional_email, ->(*args) { { "success" => true } }) do
-      with_singleton_method_stub(AuthenticationService, :generate_otp, ->(email) { code }) do
+    with_singleton_method_stub(LoopsService, :send_transactional_email, ->(*_args, **_kwargs) { { "success" => true } }) do
+      with_singleton_method_stub(AuthenticationService, :generate_otp, ->(_email) { code }) do
         post auth_otp_request_path, params: { email: @email }
       end
     end
 
-    # Verify OTP (sets session[:auth_token])
     post auth_otp_verify_path, params: { code: code }
-    # Clear flash after authentication by following redirect
-    follow_redirect! if response.redirect?
-  end
-
-  # Helper to set up LoopsService stubs for update tests
-  def with_loops_service_stubs
-    mock_response = @mock_update_response.dup
-    mock_contact_array = [ @mock_contact ]
-    original_update_contact = LoopsService.method(:update_contact)
-    original_find_contact = LoopsService.method(:find_contact)
-
-    LoopsService.define_singleton_method(:update_contact) do |email:, **kwargs|
-      mock_response
-    end
-
-    LoopsService.define_singleton_method(:find_contact) do |**args|
-      mock_contact_array
-    end
-
-    begin
-      yield
-    ensure
-      LoopsService.define_singleton_method(:update_contact, original_update_contact)
-      LoopsService.define_singleton_method(:find_contact, original_find_contact)
+    with_singleton_method_stub(LoopsService, :find_contact, ->(**_args) { [ @mock_contact ] }) do
+      follow_redirect! if response.redirect?
     end
   end
 
@@ -189,7 +111,7 @@ class ProfileUpdateControllerTest < ActionDispatch::IntegrationTest
   test "edit shows logout control when authenticated" do
     authenticate_user
 
-    with_loops_http_stub do
+    with_loops do
       get profile_edit_path
       assert_response :success
       assert_match(/Log out/i, response.body)
@@ -202,12 +124,11 @@ class ProfileUpdateControllerTest < ActionDispatch::IntegrationTest
     assert_redirected_to auth_otp_request_path
   end
 
-  # Test the full flow end-to-end instead of stubbing
-  test "full flow: request OTP, verify, edit profile, update profile" do
+  test "full flow: request OTP, verify, edit profile, queue update, and dispatch" do
     # Step 1: Request OTP
     code = AuthenticationService.generate_otp(@email)
-    with_singleton_method_stub(LoopsService, :send_transactional_email, ->(*args) { { "success" => true } }) do
-      with_singleton_method_stub(AuthenticationService, :generate_otp, ->(email) { code }) do
+    with_singleton_method_stub(LoopsService, :send_transactional_email, ->(*_args, **_kwargs) { { "success" => true } }) do
+      with_singleton_method_stub(AuthenticationService, :generate_otp, ->(_email) { code }) do
         post auth_otp_request_path, params: { email: @email }
         assert_redirected_to auth_otp_verify_path
       end
@@ -216,68 +137,121 @@ class ProfileUpdateControllerTest < ActionDispatch::IntegrationTest
     # Step 2: Verify OTP
     post auth_otp_verify_path, params: { code: code }
     assert_redirected_to profile_edit_path
-    follow_redirect! # Clear flash
+    follow_redirect!
 
-    with_loops_http_stub do
+    with_loops do |captured|
       # Step 3: Edit profile (should load data)
       get profile_edit_path
       assert_response :success
       assert_match(/John/, response.body)
 
-      # Step 4: Update profile (assert payload sent)
-      with_capture_update do |captured|
-        silence_audit_side_effects do
-          patch profile_path, params: { firstName: "Jane" }
-          assert_redirected_to profile_edit_path
-          assert_equal 1, captured.size
-          assert_equal "test@example.com", captured.first[:email]
-          assert_equal "Jane", captured.first[:payload]["firstName"]
-        end
-      end
+      # Step 4: Update profile queues an outbox envelope instead of calling Loops directly
+      patch profile_path, params: { firstName: "Jane" }
+      assert_redirected_to profile_edit_path
+      assert_match(/profile changes are saved/i, flash[:notice])
+      assert_empty captured, "controller must queue via outbox, not call Loops directly"
+      assert_equal 0, LoopsContactChangeAudit.where(email_normalized: @email_normalized).count
+
+      envelope = last_envelope
+      assert_not_nil envelope
+      assert envelope.queued?
+      assert envelope.self_service?
+      assert_nil envelope.sync_source_id
+      assert_equal "Jane", envelope.payload.dig("firstName", "value")
+      assert_equal "upsert", envelope.payload.dig("firstName", "strategy")
+      assert_equal "profile_update", envelope.provenance["purpose"]
+      assert_equal "profile_edit", envelope.provenance["page"]
+      assert_equal @email, envelope.provenance["authenticated_email"]
+      assert_equal({ "firstName" => "John" }, envelope.provenance["observed"])
+      assert envelope.provenance.dig("request", "ip").present?
+
+      # Step 5: Dispatcher sends to Loops, updates baseline, and writes audit log
+      dispatch!
+      assert_equal 1, captured.size
+      assert_equal @email_normalized, captured.first[:email]
+      assert_equal({ firstName: "Jane" }, captured.first[:payload])
+      assert envelope.reload.sent?
+
+      audit = LoopsContactChangeAudit.find_by(email_normalized: @email_normalized, field_name: "firstName")
+      assert_not_nil audit
+      assert_equal true, audit.is_self_service
+      assert_nil audit.sync_source_id
+      assert_equal "John", audit.former_loops_value
+      assert_equal "Jane", audit.new_loops_value
+      assert_equal "upsert", audit.strategy
+      assert_equal "test_id_123", audit.request_id
+      assert_equal envelope.id, audit.provenance["outbox_envelope_id"]
+      assert_equal "profile_update", audit.provenance["purpose"]
+      assert_equal "Jane", LoopsFieldBaseline.find_by(email_normalized: @email_normalized, field_name: "firstName").last_sent_value
     end
   end
 
   test "update allows editing one address field when others already stored" do
     authenticate_user
 
-    with_loops_http_stub do
-      with_capture_update do |captured|
-        silence_audit_side_effects do
-          patch profile_path, params: {
-            addressLine1: "456 New St"
-          }
+    with_loops do |captured|
+      patch profile_path, params: {
+        addressLine1: "456 New St"
+      }
 
-          assert_redirected_to profile_edit_path
-          follow_redirect! if response.redirect?
-          assert_nil flash[:error]
-          assert_equal 1, captured.size
-          assert_equal "456 New St", captured.first[:payload]["addressLine1"]
-        end
-      end
+      assert_redirected_to profile_edit_path
+      assert_nil flash[:error]
+      assert_empty captured
+
+      dispatch!
+      assert_equal 1, captured.size
+      assert_equal({ addressLine1: "456 New St" }, captured.first[:payload])
     end
   end
 
   test "update allows partial address changes when unchanged required fields are resubmitted" do
     authenticate_user
 
-    with_loops_http_stub do
-      with_capture_update do |captured|
-        silence_audit_side_effects do
-          patch profile_path, params: {
-            addressLine1: "456 New St",
-            addressCity: "Springfield",
-            addressState: "IL",
-            addressZipCode: "62701",
-            addressCountry: "USA"
-          }
+    with_loops do |captured|
+      patch profile_path, params: {
+        addressLine1: "456 New St",
+        addressCity: "Springfield",
+        addressState: "IL",
+        addressZipCode: "62701",
+        addressCountry: "USA"
+      }
 
-          assert_redirected_to profile_edit_path
-          follow_redirect! if response.redirect?
-          assert_nil flash[:error]
-          assert_equal 1, captured.size
-          assert_equal({ "addressLine1" => "456 New St" }, captured.first[:payload])
-        end
-      end
+      assert_redirected_to profile_edit_path
+      assert_nil flash[:error]
+      assert_empty captured
+
+      dispatch!
+      assert_equal 1, captured.size
+      assert_equal({ addressLine1: "456 New St" }, captured.first[:payload])
+    end
+  end
+
+  test "update clears addressLine2 with override strategy when editing a required address field" do
+    authenticate_user
+
+    contact_with_line2 = @mock_contact.merge("addressLine2" => "Apt 4")
+    with_loops(contact_with_line2) do |captured|
+      patch profile_path, params: {
+        addressLine1: "456 New St",
+        addressLine2: ""
+      }
+
+      assert_redirected_to profile_edit_path
+      assert_nil flash[:error]
+
+      envelope = last_envelope
+      assert_equal "override", envelope.payload.dig("addressLine2", "strategy")
+      assert_nil envelope.payload.dig("addressLine2", "value")
+
+      dispatch!
+      assert_equal 1, captured.size
+      assert_equal({ addressLine1: "456 New St", addressLine2: nil }, captured.first[:payload])
+
+      audit = LoopsContactChangeAudit.find_by(email_normalized: @email_normalized, field_name: "addressLine2")
+      assert_not_nil audit
+      assert_equal "Apt 4", audit.former_loops_value
+      assert_nil audit.new_loops_value
+      assert_equal "override", audit.strategy
     end
   end
 
@@ -292,49 +266,43 @@ class ProfileUpdateControllerTest < ActionDispatch::IntegrationTest
       "addressCountry" => nil
     )
 
-    with_singleton_method_stub(LoopsService, :find_contact, ->(**args) { [ no_address_contact ] }) do
+    with_loops(no_address_contact) do
       patch profile_path, params: {
         addressLine1: "456 New St"
       }
 
       assert_redirected_to profile_edit_path
       assert_match(/required/i, flash[:error])
+      assert_nil last_envelope
     end
   end
 
   test "update allows editing addressLine2 independently" do
-    # Authenticate first
     authenticate_user
 
-    with_loops_http_stub do
-      with_capture_update do |captured|
-        silence_audit_side_effects do
-          # Update only addressLine2 - don't include birthday fields
-          patch profile_path, params: {
-            addressLine2: "Apt 5",
-            birthdayYear: "",
-            birthdayMonth: "",
-            birthdayDay: ""
-          }
+    with_loops do |captured|
+      patch profile_path, params: {
+        addressLine2: "Apt 5",
+        birthdayYear: "",
+        birthdayMonth: "",
+        birthdayDay: ""
+      }
 
-          assert_redirected_to profile_edit_path
-          follow_redirect! if response.redirect?
-          assert_nil flash[:error]
-          assert_equal 1, captured.size
-          assert_equal "test@example.com", captured.first[:email]
-          assert_equal "Apt 5", captured.first[:payload]["addressLine2"]
-          assert_nil captured.first[:payload]["addressLine1"]
-        end
-      end
+      assert_redirected_to profile_edit_path
+      assert_nil flash[:error]
+      assert_empty captured
+
+      dispatch!
+      assert_equal 1, captured.size
+      assert_equal @email_normalized, captured.first[:email]
+      assert_equal({ addressLine2: "Apt 5" }, captured.first[:payload])
     end
   end
 
   test "update validates birthday fields" do
-    # Authenticate first
     authenticate_user
 
-    with_singleton_method_stub(LoopsService, :find_contact, ->(**args) { [ @mock_contact ] }) do
-      # Try to update only year
+    with_loops do
       patch profile_path, params: {
         birthdayYear: "1991",
         birthdayMonth: "",
@@ -343,32 +311,30 @@ class ProfileUpdateControllerTest < ActionDispatch::IntegrationTest
 
       assert_redirected_to profile_edit_path
       assert_match(/all fields.*required/i, flash[:error])
+      assert_nil last_envelope
     end
   end
 
   test "update validates birthday date" do
-    # Authenticate first
     authenticate_user
 
-    with_singleton_method_stub(LoopsService, :find_contact, ->(**args) { [ @mock_contact ] }) do
-      # Invalid date
+    with_loops do
       patch profile_path, params: {
         birthdayYear: "1990",
-        birthdayMonth: "13", # Invalid month
-        birthdayDay: "32" # Invalid day
+        birthdayMonth: "13",
+        birthdayDay: "32"
       }
 
       assert_redirected_to profile_edit_path
       assert_match(/Invalid date/i, flash[:error])
+      assert_nil last_envelope
     end
   end
 
-  test "update shows no changes message when nothing changed" do
-    # Authenticate first
+  test "update shows no changes message when nothing changed and does not queue" do
     authenticate_user
 
-    with_singleton_method_stub(LoopsService, :find_contact, ->(**args) { [ @mock_contact ] }) do
-      # Submit form with all same values
+    with_loops do
       patch profile_path, params: {
         firstName: "John",
         lastName: "Doe",
@@ -380,126 +346,133 @@ class ProfileUpdateControllerTest < ActionDispatch::IntegrationTest
 
       assert_redirected_to profile_edit_path
       assert_equal "No changes detected", flash[:notice]
+      assert_nil last_envelope
     end
   end
 
-  test "update creates audit log with is_self_service flag" do
-    # Authenticate first
+  test "edit shows pending changes before dispatch and second identical submit is a noop" do
     authenticate_user
 
-    with_loops_http_stub do
-      patch profile_path, params: { firstName: "Jane" }
+    with_loops do |captured|
+      patch profile_path, params: { firstName: "Jane", birthdayYear: "1995", birthdayMonth: "6", birthdayDay: "20" }
+      assert_equal 1, LoopsOutboxEnvelope.where(email_normalized: @email_normalized).count
 
-      # Verify the response was successful
-      assert_redirected_to profile_edit_path
-      follow_redirect! if response.redirect?
-      assert_nil flash[:error], "Update should succeed, but got error: #{flash[:error]}"
+      get profile_edit_path
+      assert_response :success
+      assert_match(/Saving your latest changes/, response.body)
+      assert_select "input[name=firstName][value=Jane]"
+      assert_select "input[name=birthdayYear][value='1995']"
+      assert_select "input[name=birthdayMonth][value='6']"
+      assert_select "input[name=birthdayDay][value='20']"
 
-      # Wait a moment for async operations if any
-      sleep 0.1
+      # Second submit diffs against the pending state, not stale Loops state
+      patch profile_path, params: { firstName: "Jane", birthdayYear: "1995", birthdayMonth: "6", birthdayDay: "20" }
+      assert_equal "No changes detected", flash[:notice]
+      assert_equal 1, LoopsOutboxEnvelope.where(email_normalized: @email_normalized).count
 
-      audit = LoopsContactChangeAudit.where(email_normalized: @email_normalized).last
-      assert_not_nil audit, "Audit log should be created"
-      assert_equal "firstName", audit.field_name
-      assert_equal true, audit.is_self_service
-      assert_nil audit.sync_source_id
-      assert_equal "profile_update", audit.provenance["purpose"]
+      dispatch!
+      assert_equal 1, captured.size
+      assert_equal({ firstName: "Jane", birthday: "1995-06-20T00:00:00.000Z" }, captured.first[:payload])
     end
+
+    # After dispatch, pending banner disappears
+    with_loops(@mock_contact.merge("firstName" => "Jane", "birthday" => "1995-06-20T00:00:00.000Z")) do
+      get profile_edit_path
+      assert_no_match(/Saving your latest changes/, response.body)
+    end
+  end
+
+  test "a failed send marks the envelope failed and writes no audit" do
+    authenticate_user
+
+    with_loops do
+      patch profile_path, params: { firstName: "Jane" }
+    end
+
+    failing = ->(**_args) { raise LoopsService::ApiError.new(500, '{"message":"boom"}') }
+    with_singleton_method_stub(LoopsService, :find_contact, ->(**_args) { [ @mock_contact ] }) do
+      with_singleton_method_stub(LoopsService, :update_contact, failing) do
+        dispatch!
+      end
+    end
+
+    assert last_envelope.failed?
+    assert_equal "self_service", last_envelope.error["stage"]
+    assert_equal 0, LoopsContactChangeAudit.where(email_normalized: @email_normalized).count
   end
 
   test "update preserves nonstandard gender value when form submits empty" do
-    # Authenticate first
     authenticate_user
 
-    # Set up a contact with a nonstandard gender value
-    nonstandard_contact = @mock_contact.dup
-    nonstandard_contact["genderSelfReported"] = "she/her"
+    nonstandard_contact = @mock_contact.merge("genderSelfReported" => "she/her")
 
-    with_singleton_method_stub(LoopsService, :find_contact, ->(**args) { [ nonstandard_contact ] }) do
-      with_capture_update do |captured|
-        silence_audit_side_effects do
-          # Submit form with empty genderSelfReported (form can't match nonstandard value)
-          # and update firstName to ensure we're actually making a change
-          patch profile_path, params: {
-            firstName: "Jane",
-            genderSelfReported: "" # Empty because form can't match "she/her"
-          }
+    with_loops(nonstandard_contact) do |captured|
+      patch profile_path, params: {
+        firstName: "Jane",
+        genderSelfReported: ""
+      }
 
-          assert_redirected_to profile_edit_path
-          follow_redirect! if response.redirect?
-          assert_nil flash[:error]
+      assert_redirected_to profile_edit_path
+      assert_nil flash[:error]
 
-          # Verify that genderSelfReported was NOT included in the update payload
-          assert_equal 1, captured.size
-          assert_equal "test@example.com", captured.first[:email]
-          assert_equal "Jane", captured.first[:payload]["firstName"]
-          assert_nil captured.first[:payload]["genderSelfReported"],
-            "genderSelfReported should not be included in update when form submits empty for nonstandard value"
-        end
-      end
+      dispatch!
+      assert_equal 1, captured.size
+      assert_equal @email_normalized, captured.first[:email]
+      assert_equal({ firstName: "Jane" }, captured.first[:payload])
     end
   end
 
   test "update includes standard gender value when changed" do
-    # Authenticate first
     authenticate_user
 
-    # Set up a contact with a standard gender value
-    contact_with_male = @mock_contact.dup
-    contact_with_male["genderSelfReported"] = "male"
+    with_loops do |captured|
+      patch profile_path, params: {
+        genderSelfReported: "female"
+      }
 
-    with_singleton_method_stub(LoopsService, :find_contact, ->(**args) { [ contact_with_male ] }) do
-      with_capture_update do |captured|
-        silence_audit_side_effects do
-          # Change gender from male to female
-          patch profile_path, params: {
-            genderSelfReported: "female"
-          }
+      assert_redirected_to profile_edit_path
+      assert_nil flash[:error]
 
-          assert_redirected_to profile_edit_path
-          follow_redirect! if response.redirect?
-          assert_nil flash[:error]
-
-          # Verify that genderSelfReported WAS included in the update payload
-          assert_equal 1, captured.size
-          assert_equal "female", captured.first[:payload]["genderSelfReported"]
-        end
-      end
+      dispatch!
+      assert_equal 1, captured.size
+      assert_equal({ genderSelfReported: "female" }, captured.first[:payload])
     end
   end
 
   test "update does not include blank fields in payload" do
-    # Authenticate first
     authenticate_user
 
-    with_singleton_method_stub(LoopsService, :find_contact, ->(**args) { [ @mock_contact ] }) do
-      with_capture_update do |captured|
-        silence_audit_side_effects do
-          # Submit form with only firstName set, others blank
-          patch profile_path, params: {
-            firstName: "Jane",
-            lastName: "",
-            genderSelfReported: "",
-            addressLine1: "",
-            addressCity: "",
-            addressState: "",
-            addressZipCode: "",
-            addressCountry: ""
-          }
+    with_loops do |captured|
+      patch profile_path, params: {
+        firstName: "Jane",
+        lastName: "",
+        genderSelfReported: "",
+        addressLine1: "",
+        addressCity: "",
+        addressState: "",
+        addressZipCode: "",
+        addressCountry: ""
+      }
 
-          assert_redirected_to profile_edit_path
-          follow_redirect! if response.redirect?
-          assert_nil flash[:error]
+      assert_redirected_to profile_edit_path
+      assert_nil flash[:error]
 
-          # Verify only firstName is in the payload (non-blank values only)
-          assert_equal 1, captured.size
-          payload = captured.first[:payload]
-          assert_equal "Jane", payload["firstName"]
-          assert_nil payload["lastName"], "Blank lastName should not be included"
-          assert_nil payload["genderSelfReported"], "Blank genderSelfReported should not be included"
-          assert_nil payload["addressLine1"], "Blank addressLine1 should not be included"
-        end
-      end
+      dispatch!
+      assert_equal 1, captured.size
+      assert_equal({ firstName: "Jane" }, captured.first[:payload])
+    end
+  end
+
+  test "pending profile update envelope does not leak into subscriptions page" do
+    authenticate_user
+
+    with_loops do
+      patch profile_path, params: { firstName: "Jane" }
+      assert last_envelope.queued?
+
+      get subscriptions_path
+      assert_response :success
+      assert_no_match(/Saving your latest changes/, response.body)
     end
   end
 end

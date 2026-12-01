@@ -12,6 +12,10 @@
   <div class="alert alert-error"><%= flash[:error] %></div>
 <% end %>
 
+<% if @pending&.any? %>
+  <div class="alert alert-notice">Saving your latest changes. They take effect within a minute; refresh to see the updated profile.</div>
+<% end %>
+
 <p class="text-muted" style="margin-bottom: 32px; font-size: 16px;">
   Edit any of the below values to update what we have stored for you in Hack Club's email list.
 </p>
