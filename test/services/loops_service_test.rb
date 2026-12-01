@@ -592,4 +592,140 @@ class LoopsServiceTest < ActiveSupport::TestCase
 
     mock_client.verify
   end
+
+  # --- 429 observability -------------------------------------------------
+
+  def build_429_then_200_client(private_email)
+    mock_error_response_429 = Minitest::Mock.new
+    mock_error_response_429.expect :status, 429
+    mock_error_response_429.expect :headers, { "x-ratelimit-limit" => "10", "x-ratelimit-remaining" => "0" }
+
+    mock_error_429 = Minitest::Mock.new
+    mock_error_429.expect :is_a?, true, [ Class ]
+    mock_error_429.expect :is_a?, true, [ Class ]
+    mock_error_429.expect :response, mock_error_response_429
+    mock_error_429.expect :is_a?, true, [ Class ]
+    mock_error_429.expect :response, mock_error_response_429
+
+    mock_response_429 = Minitest::Mock.new
+    mock_response_429.expect :error, mock_error_429
+
+    mock_response_200 = create_mock_response(status: 200, body: "[]", headers: {})
+
+    mock_client = Minitest::Mock.new
+    mock_client.expect(:get, mock_response_429) { |url| url.include?(CGI.escape(private_email)) || url.include?(private_email) }
+    mock_client.expect :get, mock_response_200, [ String ]
+    mock_client
+  end
+
+  def capture_rails_log
+    io = StringIO.new
+    original_logger = Rails.logger
+    Rails.logger = ActiveSupport::Logger.new(io)
+    yield
+    io.string
+  ensure
+    Rails.logger = original_logger
+  end
+
+  test "429 logs a warning without the email address or API token" do
+    private_email = "rate-limit-private@example.com"
+    mock_client = build_429_then_200_client(private_email)
+
+    log = nil
+    LoopsRateLimitMetrics.stub :record_429!, nil do
+      LoopsService.stub :http_client, mock_client do
+        log = capture_rails_log do
+          LoopsService.find_contact(email: private_email)
+        end
+      end
+    end
+
+    mock_client.verify
+    warning = log.lines.grep(/HTTP 429/)
+    assert_equal 1, warning.size, "Expected exactly one 429 warning, got: #{log.inspect}"
+    assert_includes warning.first, "method=GET"
+    assert_includes warning.first, "path=/api/v1/contacts/find"
+    assert_includes warning.first, "attempt=1/6"
+
+    refute_includes log, private_email
+    refute_includes log, CGI.escape(private_email)
+    refute_includes log, "rate-limit-private"
+    refute_includes log, "test_api_key_123"
+    refute_includes log, "Bearer"
+    refute_includes warning.first, "?", "Query string (which carries the email) must not be logged"
+    refute_includes warning.first, "email="
+  end
+
+  test "429 increments the hourly Redis counter with a TTL" do
+    test_key = "#{LoopsRateLimitMetrics::KEY_PREFIX}:test-#{SecureRandom.hex(6)}"
+    mock_client = build_429_then_200_client("counter-test@example.com")
+
+    begin
+      LoopsRateLimitMetrics.stub :bucket_key, test_key do
+        LoopsService.stub :http_client, mock_client do
+          LoopsService.find_contact(email: "counter-test@example.com")
+        end
+      end
+
+      mock_client.verify
+      assert_equal "1", REDIS_FOR_RATE_LIMITING.get(test_key)
+      ttl = REDIS_FOR_RATE_LIMITING.ttl(test_key)
+      assert_operator ttl, :>, 25 * 3600, "Bucket must outlive a full 24h window"
+      assert_operator ttl, :<=, LoopsRateLimitMetrics::BUCKET_TTL_SECONDS
+    ensure
+      REDIS_FOR_RATE_LIMITING.del(test_key)
+    end
+  end
+
+  test "429 counter is recorded once per 429 response, including the final one" do
+    calls = 0
+    mock_client = build_429_then_200_client("count-calls@example.com")
+
+    LoopsRateLimitMetrics.stub :record_429!, -> { calls += 1 } do
+      LoopsService.stub :http_client, mock_client do
+        LoopsService.find_contact(email: "count-calls@example.com")
+      end
+    end
+
+    assert_equal 1, calls
+  end
+
+  test "429 counter failure does not break the request" do
+    mock_client = build_429_then_200_client("redis-down@example.com")
+    failing_redis = Object.new
+    def failing_redis.multi(*) = raise(Redis::CannotConnectError, "down")
+
+    result = nil
+    LoopsRateLimitMetrics.stub :redis, failing_redis do
+      LoopsService.stub :http_client, mock_client do
+        result = LoopsService.find_contact(email: "redis-down@example.com")
+      end
+    end
+
+    assert_equal [], result
+  end
+
+  test "rate limit metrics expose 1h and 24h counts from hourly buckets" do
+    now = Time.utc(2001, 2, 3, 10, 30, 0) # unique past hour so parallel tests can't collide
+    keys = (0..25).map { |i| LoopsRateLimitMetrics.bucket_key(now - i.hours) }
+    begin
+      REDIS_FOR_RATE_LIMITING.del(*keys)
+      3.times { LoopsRateLimitMetrics.record_429!(now: now) }                 # current hour
+      4.times { LoopsRateLimitMetrics.record_429!(now: now - 1.hour) }        # previous hour, half in window
+      5.times { LoopsRateLimitMetrics.record_429!(now: now - 5.hours) }
+      6.times { LoopsRateLimitMetrics.record_429!(now: now - 24.hours) }      # 24h edge, half in window
+      7.times { LoopsRateLimitMetrics.record_429!(now: now - 25.hours) }      # outside 24h window
+
+      assert_equal "3", REDIS_FOR_RATE_LIMITING.get(LoopsRateLimitMetrics.bucket_key(now))
+      assert_equal "metrics:loops:429:2001020310", LoopsRateLimitMetrics.bucket_key(now)
+      assert_equal 3 + 2, LoopsRateLimitMetrics.last_hour(now: now)
+      assert_equal 3 + 4 + 5 + 3, LoopsRateLimitMetrics.last_24h(now: now)
+
+      at_top_of_hour = Time.utc(2001, 2, 3, 10, 0, 0)
+      assert_equal 3 + 4, LoopsRateLimitMetrics.last_hour(now: at_top_of_hour)
+    ensure
+      REDIS_FOR_RATE_LIMITING.del(*keys)
+    end
+  end
 end

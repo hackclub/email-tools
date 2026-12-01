@@ -16,6 +16,25 @@ class SystemStatus
   ENVELOPE_WAIT_DEGRADED_SECONDS = 900
   ENVELOPE_WAIT_DOWN_SECONDS = 3600
 
+  # Sidekiq dead-set growth (jobs that died in the last hour). The absolute
+  # dead_size is NOT used: it carries a long-lived baseline (e.g. 5 old jobs)
+  # that says nothing about current health.
+  DEAD_GROWTH_DEGRADED_PER_HOUR = 3
+  DEAD_GROWTH_DOWN_PER_HOUR = 25
+
+  # Envelopes that hit a transient Loops failure (timeout, 5xx, 429, network)
+  # in the last hour and have not since been delivered.
+  TRANSIENT_FAILURES_DEGRADED_PER_HOUR = 25
+  TRANSIENT_FAILURES_DOWN_PER_HOUR = 250
+
+  # failed / (delivered + failed) over the last hour. Permanent errors
+  # (invalid or blocked emails, body too long) happen every day, so a few
+  # failures must never alert on their own: the ratio only counts once there
+  # is a meaningful sample, and the thresholds sit well above the daily noise.
+  FAILURE_RATIO_MIN_SAMPLE = 50
+  FAILURE_RATIO_DEGRADED = 0.25
+  FAILURE_RATIO_DOWN = 0.6
+
   def self.snapshot
     cached = REDIS_FOR_RATE_LIMITING.get(CACHE_KEY)
     if cached
@@ -63,7 +82,15 @@ class SystemStatus
     SQL
 
     created_last_hour = LoopsOutboxEnvelope.where("created_at > ?", now - 1.hour).count
-    failed_last_hour = LoopsOutboxEnvelope.where(status: "failed").where("updated_at > ?", now - 1.hour).count
+    failed_last_hour_scope = LoopsOutboxEnvelope.failed.where("updated_at > ?", now - 1.hour)
+    failed_last_hour = failed_last_hour_scope.count
+    permanent_failures_last_hour = failed_last_hour_scope.where("error->>'transient' = 'false'").count
+    transient_failures_last_hour = LoopsOutboxEnvelope
+      .where(status: %w[queued failed])
+      .where("error->>'transient' = 'true'")
+      .where("updated_at > ?", now - 1.hour)
+      .count
+    retrying_envelopes = queued_envelopes.where("attempt_count > 0").count
 
     snapshot = {
       "generated_at" => now.utc.iso8601,
@@ -71,6 +98,7 @@ class SystemStatus
       "workers" => { "processes" => processes, "busy_threads" => stats.workers_size },
       "retry_size" => stats.retry_size,
       "dead_size" => stats.dead_size,
+      "dead_added_last_hour" => dead_added_since(now - 1.hour),
       "polling" => {
         "active_sources" => total_sources,
         "polled_within_2m" => polled_2m,
@@ -83,13 +111,35 @@ class SystemStatus
         "oldest_waiting_seconds" => oldest_queued_age,
         "delivered_last_hour" => delivery_row["delivered_last_hour"].to_i,
         "failed_last_hour" => failed_last_hour,
+        "permanent_failures_last_hour" => permanent_failures_last_hour,
+        "transient_failures_last_hour" => transient_failures_last_hour,
+        "retrying" => retrying_envelopes,
+        "failure_ratio_last_hour" => failure_ratio(delivery_row["delivered_last_hour"].to_i, failed_last_hour),
         "median_delivery_seconds" => delivery_row["median_seconds"]&.to_f&.round(1),
         "p95_delivery_seconds" => delivery_row["p95_seconds"]&.to_f&.round(1)
+      },
+      "loops_rate_limited" => {
+        "last_hour" => LoopsRateLimitMetrics.last_hour(now: now),
+        "last_24h" => LoopsRateLimitMetrics.last_24h(now: now)
       }
     }
 
     snapshot["verdict"] = verdict_for(snapshot)
     snapshot
+  end
+
+  # Number of Sidekiq jobs moved to the dead set since `since`. Dead-set
+  # entries are scored by the epoch seconds at which they died.
+  def self.dead_added_since(since)
+    Sidekiq.redis { |conn| conn.call("ZCOUNT", "dead", since.to_f.to_s, "+inf") }.to_i
+  end
+
+  # Returns nil until there is a meaningful sample (see FAILURE_RATIO_MIN_SAMPLE).
+  def self.failure_ratio(delivered, failed)
+    attempted = delivered.to_i + failed.to_i
+    return nil if attempted < FAILURE_RATIO_MIN_SAMPLE
+
+    (failed.to_f / attempted).round(3)
   end
 
   def self.verdict_for(snapshot)
@@ -99,15 +149,24 @@ class SystemStatus
     stale = snapshot.dig("polling", "stale_sources").to_i
     stale_ratio = total.positive? ? stale.to_f / total : 0.0
     processes = snapshot.dig("workers", "processes").to_i
+    dead_growth = snapshot["dead_added_last_hour"].to_i
+    transient_failures = snapshot.dig("dispatch", "transient_failures_last_hour").to_i
+    ratio = snapshot.dig("dispatch", "failure_ratio_last_hour")
 
     return "down" if processes.zero?
     return "down" if worst_latency > QUEUE_LATENCY_DOWN_SECONDS
     return "down" if oldest_wait > ENVELOPE_WAIT_DOWN_SECONDS
     return "down" if stale_ratio > 0.5
+    return "down" if dead_growth >= DEAD_GROWTH_DOWN_PER_HOUR
+    return "down" if transient_failures >= TRANSIENT_FAILURES_DOWN_PER_HOUR
+    return "down" if ratio && ratio.to_f > FAILURE_RATIO_DOWN
 
     return "degraded" if worst_latency > QUEUE_LATENCY_DEGRADED_SECONDS
     return "degraded" if oldest_wait > ENVELOPE_WAIT_DEGRADED_SECONDS
     return "degraded" if stale_ratio > 0.05
+    return "degraded" if dead_growth >= DEAD_GROWTH_DEGRADED_PER_HOUR
+    return "degraded" if transient_failures >= TRANSIENT_FAILURES_DEGRADED_PER_HOUR
+    return "degraded" if ratio && ratio.to_f > FAILURE_RATIO_DEGRADED
 
     "ok"
   end

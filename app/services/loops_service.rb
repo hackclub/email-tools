@@ -136,6 +136,20 @@ class LoopsService
       )
     end
 
+    # Logs a 429 without the query string (which may carry an email or userId),
+    # request body, or headers (which carry the API token).
+    def log_rate_limited(method, url, attempt:, max_attempts:)
+      path = begin
+        URI.parse(url).path
+      rescue URI::InvalidURIError
+        "unknown"
+      end
+      Rails.logger.warn(
+        "LoopsService: Loops API rate limited (HTTP 429) method=#{method.to_s.upcase} path=#{path} " \
+        "attempt=#{attempt}/#{max_attempts}"
+      )
+    end
+
     def make_request(method, url, body: nil, max_retries: 5, retry_count: 0)
       # Apply global rate limiting (10 req/sec)
       global_rate_limiter.acquire!
@@ -167,6 +181,8 @@ class LoopsService
         # Handle 429 Rate Limit responses with retry
         if status == 429
           new_retry_count = retry_count + 1
+          log_rate_limited(method, url, attempt: new_retry_count, max_attempts: max_retries + 1)
+          LoopsRateLimitMetrics.record_429!
 
           if new_retry_count > max_retries
             # Get error body and message

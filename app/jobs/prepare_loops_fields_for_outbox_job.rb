@@ -6,6 +6,19 @@ class PrepareLoopsFieldsForOutboxJob
 
   sidekiq_options queue: :default
 
+  # Loops contact fields that identify the contact or control its subscription
+  # state. These are only ever set by the dispatcher (email, subscription
+  # handling) or by "Loops List - ..." fields (mailingLists), never by a
+  # dynamic "Loops - <field>" column or an AI-derived field. Matching is
+  # case-insensitive and ignores surrounding whitespace, so "Loops - userID" or
+  # "Loops - Override - Subscribed " cannot slip through either.
+  RESERVED_LOOPS_FIELDS = %w[subscribed unsubscribed email userId id mailingLists].freeze
+  RESERVED_LOOPS_FIELDS_NORMALIZED = RESERVED_LOOPS_FIELDS.map(&:downcase).to_set.freeze
+
+  def self.reserved_loops_field?(name)
+    RESERVED_LOOPS_FIELDS_NORMALIZED.include?(name.to_s.strip.downcase)
+  end
+
   # OUTPUT ENVELOPE FORMAT
   # ======================
   #
@@ -94,6 +107,12 @@ class PrepareLoopsFieldsForOutboxJob
 
         # Convert extracted data to envelope format
         extracted_data.each do |loops_field, field_value|
+          loops_field = loops_field.to_s
+          if self.class.reserved_loops_field?(loops_field)
+            log_reserved_field_skipped(field_id, loops_field)
+            next
+          end
+
           # Use override strategy for setFullAddress, upsert for setFullName
           strategy = (special_field_type =~ /setFullAddress/i) ? :override : :upsert
 
@@ -192,6 +211,12 @@ class PrepareLoopsFieldsForOutboxJob
       # Map field name and determine strategy
       loops_field_name, strategy = map_field_name_and_strategy(field_name)
 
+      # Never let a dynamic field overwrite identity or subscription state
+      if self.class.reserved_loops_field?(loops_field_name)
+        log_reserved_field_skipped(field_id, loops_field_name)
+        next
+      end
+
       # Extract values
       value = field_data["value"]
       old_value = field_data["old_value"]
@@ -231,6 +256,15 @@ class PrepareLoopsFieldsForOutboxJob
   end
 
   private
+
+  # Logs only the Airtable field id and the Loops field name — never the
+  # email or the value.
+  def log_reserved_field_skipped(field_id, loops_field_name)
+    Rails.logger.warn(
+      "PrepareLoopsFieldsForOutboxJob: skipped reserved Loops field " \
+      "#{loops_field_name.inspect} from sync field #{field_id}"
+    )
+  end
 
   # Map sync source field name to Loops field name and determine strategy
   # Examples:
