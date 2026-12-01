@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_08_15_050001) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_01_000000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
   enable_extension "pg_trgm"
@@ -125,9 +125,11 @@ ActiveRecord::Schema[8.1].define(version: 2026_08_15_050001) do
   end
 
   create_table "loops_outbox_envelopes", force: :cascade do |t|
+    t.integer "attempt_count", default: 0, null: false
     t.datetime "created_at", null: false
     t.string "email_normalized", null: false
     t.jsonb "error", default: {}
+    t.datetime "next_attempt_at"
     t.jsonb "payload", null: false
     t.jsonb "provenance", default: {}, null: false
     t.enum "status", default: "queued", null: false, enum_type: "loops_outbox_envelope_status"
@@ -135,6 +137,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_08_15_050001) do
     t.datetime "updated_at", null: false
     t.index ["created_at"], name: "index_loops_outbox_envelopes_on_created_at"
     t.index ["email_normalized", "status"], name: "index_loops_outbox_envelopes_on_email_normalized_and_status"
+    t.index ["status", "next_attempt_at", "created_at"], name: "idx_loops_outbox_envelopes_dispatch_schedule"
     t.index ["status"], name: "index_loops_outbox_envelopes_on_status"
     t.index ["sync_source_id"], name: "index_loops_outbox_envelopes_on_sync_source_id"
   end

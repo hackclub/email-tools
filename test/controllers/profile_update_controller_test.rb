@@ -382,7 +382,27 @@ class ProfileUpdateControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "a failed send marks the envelope failed and writes no audit" do
+  test "a permanently failed send marks the envelope failed and writes no audit" do
+    authenticate_user
+
+    with_loops do
+      patch profile_path, params: { firstName: "Jane" }
+    end
+
+    failing = ->(**_args) { raise LoopsService::ApiError.new(400, '{"message":"Email is blocked"}') }
+    with_singleton_method_stub(LoopsService, :find_contact, ->(**_args) { [ @mock_contact ] }) do
+      with_singleton_method_stub(LoopsService, :update_contact, failing) do
+        dispatch!
+      end
+    end
+
+    assert last_envelope.failed?
+    assert_equal "self_service", last_envelope.error["stage"]
+    assert_equal "email_blocked", last_envelope.error["category"]
+    assert_equal 0, LoopsContactChangeAudit.where(email_normalized: @email_normalized).count
+  end
+
+  test "a transient failure keeps profile update envelope queued with backoff" do
     authenticate_user
 
     with_loops do
@@ -396,8 +416,10 @@ class ProfileUpdateControllerTest < ActionDispatch::IntegrationTest
       end
     end
 
-    assert last_envelope.failed?
-    assert_equal "self_service", last_envelope.error["stage"]
+    assert last_envelope.queued?
+    assert_equal 1, last_envelope.attempt_count
+    assert last_envelope.next_attempt_at > Time.current
+    assert_equal true, last_envelope.error["transient"]
     assert_equal 0, LoopsContactChangeAudit.where(email_normalized: @email_normalized).count
   end
 

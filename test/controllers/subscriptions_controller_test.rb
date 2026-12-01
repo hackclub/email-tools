@@ -288,7 +288,31 @@ class SubscriptionsControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "a failed send marks the envelope failed, writes no audit, and shows in the change log" do
+  test "a permanently failed send marks the envelope failed, writes no audit, and shows in the change log" do
+    authenticate_user
+    with_loops({ "email" => @email, "subscribed" => false, "mailingLists" => {} }) do
+      patch subscriptions_path, params: { subscribed: "1" }
+    end
+
+    failing = ->(**args) { raise LoopsService::ApiError.new(400, '{"message":"Email is blocked"}') }
+    with_singleton_method_stub(LoopsService, :find_contact, ->(**args) { [ { "email" => @email, "subscribed" => false } ] }) do
+      with_singleton_method_stub(LoopsService, :update_contact, failing) do
+        dispatch!
+      end
+    end
+
+    assert last_envelope.failed?
+    assert_equal "self_service", last_envelope.error["stage"]
+    assert_equal "email_blocked", last_envelope.error["category"]
+    assert_equal 0, LoopsContactChangeAudit.where(email_normalized: @email_normalized).count
+
+    with_loops({ "email" => @email, "subscribed" => false, "mailingLists" => {} }) do
+      get subscriptions_path
+      assert_select ".change-log li", text: /Subscribe to Hack Club emails.*failed/m
+    end
+  end
+
+  test "a transient 500 error schedules retry and stays queued until attempts are exhausted" do
     authenticate_user
     with_loops({ "email" => @email, "subscribed" => false, "mailingLists" => {} }) do
       patch subscriptions_path, params: { subscribed: "1" }
@@ -301,14 +325,11 @@ class SubscriptionsControllerTest < ActionDispatch::IntegrationTest
       end
     end
 
-    assert last_envelope.failed?
-    assert_equal "self_service", last_envelope.error["stage"]
+    assert last_envelope.queued?
+    assert_equal 1, last_envelope.attempt_count
+    assert last_envelope.next_attempt_at > Time.current
+    assert_equal true, last_envelope.error["transient"]
     assert_equal 0, LoopsContactChangeAudit.where(email_normalized: @email_normalized).count
-
-    with_loops({ "email" => @email, "subscribed" => false, "mailingLists" => {} }) do
-      get subscriptions_path
-      assert_select ".change-log li", text: /Subscribe to Hack Club emails.*failed/m
-    end
   end
 
   test "switch email link returns to subscriptions after verifying" do

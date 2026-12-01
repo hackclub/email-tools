@@ -759,16 +759,16 @@ class LoopsDispatchWorkerTest < ActiveSupport::TestCase
         sync_source_id: @sync_source.id
       )
 
-      # Run the dispatch worker - should raise exception but mark envelope as failed
+      # Run the dispatch worker - marks envelope as permanently failed without crashing batch
       worker = LoopsDispatchWorker.new
       ensure_worker_can_run(worker)
-      assert_raises(StandardError) do
-        worker.perform
-      end
+      worker.perform
 
       # Reload envelope and verify it was marked as failed
       envelope.reload
       assert_equal "failed", envelope.status, "Envelope should be marked as failed"
+      assert_equal 1, envelope.attempt_count
+      assert_nil envelope.next_attempt_at
 
       # Verify error details were stored
       assert_not_nil envelope.error, "Error details should be stored"
@@ -1014,7 +1014,7 @@ class LoopsDispatchWorkerTest < ActiveSupport::TestCase
     # (permanent 4xx errors are swallowed and not retried)
     original_method = LoopsFieldBaseline.method(:check_contact_existence_and_load_baselines)
     LoopsFieldBaseline.define_singleton_method(:check_contact_existence_and_load_baselines) do |email_normalized:|
-      raise LoopsService::ApiError.new(500, '{"message": "Invalid email address"}')
+      raise LoopsService::ApiError.new(400, '{"message": "Invalid email address"}')
     end
 
     begin
@@ -1037,23 +1037,23 @@ class LoopsDispatchWorkerTest < ActiveSupport::TestCase
       # Run the dispatch worker
       worker = LoopsDispatchWorker.new
       ensure_worker_can_run(worker)
-      assert_raises(LoopsService::ApiError) do
-        worker.perform
-      end
+      worker.perform
 
-      # Simulate what happens if Sidekiq retries: verify envelope is still marked as failed
-      # even after the exception is raised
+      # Permanent 400 preflight error marks envelope failed immediately
       envelope.reload
-      assert_equal "failed", envelope.status, "Envelope MUST remain marked as failed after exception"
+      assert_equal "failed", envelope.status, "Envelope MUST be marked as failed on permanent preflight error"
+      assert_equal 1, envelope.attempt_count
+      assert_nil envelope.next_attempt_at
+      assert_equal false, envelope.error["transient"]
+      assert_equal "invalid_email", envelope.error["category"]
 
       # Verify error details persist
-      assert_not_nil envelope.error, "Error details must persist after exception"
+      assert_not_nil envelope.error, "Error details must persist"
       assert_equal "preflight_check", envelope.error["stage"], "Error stage must persist"
 
       # Verify that running the worker again doesn't try to process the failed envelope
-      # (it should be skipped since it's no longer queued)
       ensure_worker_can_run(worker)
-      processed_count = worker.perform
+      worker.perform
       envelope.reload
       assert_equal "failed", envelope.status, "Envelope should remain failed and not be reprocessed"
 
@@ -1285,29 +1285,169 @@ class LoopsDispatchWorkerTest < ActiveSupport::TestCase
 
     updated_emails = []
     original_try_with_lock = LoopsWriteLock.method(:try_with_lock)
+    original_find_contact = LoopsService.method(:find_contact)
+    original_update_contact = LoopsService.method(:update_contact)
+
     LoopsWriteLock.define_singleton_method(:try_with_lock) do |email, &block|
       next false if email == locked_email
       original_try_with_lock.call(email, &block)
     end
+    LoopsService.define_singleton_method(:find_contact) do |email:|
+      [ { "email" => email, "firstName" => "Old" } ]
+    end
+    LoopsService.define_singleton_method(:update_contact) do |email:, **_kwargs|
+      updated_emails << email
+      { "success" => true, "id" => "req_unlock" }
+    end
 
     begin
-      LoopsService.stub(:find_contact, ->(email:) { [ { "email" => email, "firstName" => "Old" } ] }) do
-        LoopsService.stub(:update_contact, ->(email:, **_kwargs) {
-          updated_emails << email
-          { "success" => true, "id" => "req_unlock" }
-        }) do
-          worker = LoopsDispatchWorker.new
-          processed = worker.perform
-          assert_equal 1, processed
-        end
-      end
+      worker = LoopsDispatchWorker.new
+      processed = worker.perform
+      assert_equal 1, processed
     ensure
       LoopsWriteLock.define_singleton_method(:try_with_lock, original_try_with_lock)
+      LoopsService.define_singleton_method(:find_contact, original_find_contact)
+      LoopsService.define_singleton_method(:update_contact, original_update_contact)
     end
 
     assert_equal [ unlocked_email ], updated_emails
     assert locked_envelope.reload.queued?, "Locked email envelope should remain queued"
     assert unlocked_envelope.reload.sent?, "Unlocked email envelope should be sent"
+  end
+
+  test "transient failure retries with exponential backoff and succeeds once next_attempt_at passes" do
+    envelope = LoopsOutboxEnvelope.create!(
+      email_normalized: @email_normalized,
+      payload: {
+        "field1" => {
+          "value" => "value1",
+          "strategy" => "upsert",
+          "modified_at" => Time.current.iso8601
+        }
+      },
+      status: :queued,
+      provenance: build_test_provenance,
+      sync_source_id: @sync_source.id
+    )
+
+    call_count = 0
+    original_update_contact = LoopsService.method(:update_contact)
+    LoopsService.define_singleton_method(:update_contact) do |email:, **kwargs|
+      call_count += 1
+      if call_count == 1
+        raise RuntimeError, "Loops API error: Loops API error: Connection reset by peer"
+      else
+        { "success" => true, "id" => "req-after-retry" }
+      end
+    end
+
+    begin
+      worker = LoopsDispatchWorker.new
+      worker.perform
+
+      envelope.reload
+      assert_equal "queued", envelope.status
+      assert_equal 1, envelope.attempt_count
+      assert_not_nil envelope.next_attempt_at
+      assert envelope.next_attempt_at > Time.current
+      assert_equal true, envelope.error["transient"]
+      assert_equal "network_error", envelope.error["category"]
+
+      # Running perform immediately while next_attempt_at is in the future does not retry yet
+      worker.perform
+      assert_equal 1, call_count
+
+      # Once next_attempt_at is due, perform retries and succeeds
+      envelope.update_column(:next_attempt_at, 1.second.ago)
+      worker.perform
+
+      envelope.reload
+      assert_equal 2, call_count
+      assert_equal "sent", envelope.status
+      assert_nil envelope.next_attempt_at
+    ensure
+      LoopsService.define_singleton_method(:update_contact, original_update_contact)
+    end
+  end
+
+  test "transient failure exhausts after MAX_ATTEMPTS and marks envelope permanently failed" do
+    envelope = LoopsOutboxEnvelope.create!(
+      email_normalized: @email_normalized,
+      payload: {
+        "field1" => {
+          "value" => "value1",
+          "strategy" => "upsert",
+          "modified_at" => Time.current.iso8601
+        }
+      },
+      status: :queued,
+      attempt_count: LoopsOutboxEnvelope::MAX_ATTEMPTS - 1,
+      provenance: build_test_provenance,
+      sync_source_id: @sync_source.id
+    )
+
+    original_update_contact = LoopsService.method(:update_contact)
+    LoopsService.define_singleton_method(:update_contact) do |email:, **kwargs|
+      raise LoopsService::ApiError.new(503, '{"message":"Service Unavailable"}')
+    end
+
+    begin
+      LoopsDispatchWorker.new.perform
+
+      envelope.reload
+      assert_equal "failed", envelope.status
+      assert_equal LoopsOutboxEnvelope::MAX_ATTEMPTS, envelope.attempt_count
+      assert_nil envelope.next_attempt_at
+      assert_equal true, envelope.error["transient"]
+      assert_equal true, envelope.error["exhausted"]
+    ensure
+      LoopsService.define_singleton_method(:update_contact, original_update_contact)
+    end
+  end
+
+  test "permanent 4xx failure does not retry and allows other emails in batch to succeed" do
+    bad_email = "blocked@example.com"
+    good_email = "good@example.com"
+
+    bad_envelope = LoopsOutboxEnvelope.create!(
+      email_normalized: bad_email,
+      payload: { "field1" => { "value" => "v1", "strategy" => "upsert", "modified_at" => Time.current.iso8601 } },
+      status: :queued,
+      provenance: build_test_provenance,
+      sync_source_id: @sync_source.id
+    )
+    good_envelope = LoopsOutboxEnvelope.create!(
+      email_normalized: good_email,
+      payload: { "field1" => { "value" => "v2", "strategy" => "upsert", "modified_at" => Time.current.iso8601 } },
+      status: :queued,
+      provenance: build_test_provenance,
+      sync_source_id: @sync_source.id
+    )
+
+    original_update_contact = LoopsService.method(:update_contact)
+    LoopsService.define_singleton_method(:update_contact) do |email:, **kwargs|
+      if email == bad_email
+        raise LoopsService::ApiError.new(400, '{"message":"Some body key or value is longer than allowable."}')
+      else
+        { "success" => true, "id" => "req-good" }
+      end
+    end
+
+    begin
+      LoopsDispatchWorker.new.perform
+
+      bad_envelope.reload
+      assert_equal "failed", bad_envelope.status
+      assert_equal 1, bad_envelope.attempt_count
+      assert_nil bad_envelope.next_attempt_at
+      assert_equal false, bad_envelope.error["transient"]
+      assert_equal "body_too_long", bad_envelope.error["category"]
+
+      good_envelope.reload
+      assert_equal "sent", good_envelope.status
+    ensure
+      LoopsService.define_singleton_method(:update_contact, original_update_contact)
+    end
   end
 
   private

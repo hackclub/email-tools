@@ -31,7 +31,7 @@ class LoopsDispatchWorker
       skipped_emails = Set.new
 
       loop do
-        scope = LoopsOutboxEnvelope.queued
+        scope = LoopsOutboxEnvelope.ready_to_dispatch
         scope = scope.where.not(email_normalized: skipped_emails.to_a) if skipped_emails.any?
         envelopes = scope.order(:created_at).limit(BATCH_SIZE).to_a
 
@@ -119,8 +119,8 @@ class LoopsDispatchWorker
     # Acquire per-email advisory lock (shared with MassUnsubscribeJob via LoopsWriteLock)
     acquired = LoopsWriteLock.try_with_lock(email_normalized) do
       begin
-        # Load all queued envelopes for this email
-        envelopes = LoopsOutboxEnvelope.queued
+        # Load all queued envelopes ready for dispatch for this email
+        envelopes = LoopsOutboxEnvelope.ready_to_dispatch
                                        .for_email(email_normalized)
                                        .order(:created_at)
                                        .to_a
@@ -140,32 +140,13 @@ class LoopsDispatchWorker
         sync_source = envelopes.first&.sync_source || SyncSource.find_by(id: envelopes.first&.provenance&.dig("sync_source_id"))
 
         # Preflight: check if contact exists and load baselines if needed
-        # This can raise LoopsService::ApiError if email is invalid
+        # This can raise LoopsService::ApiError or transient transport errors
         begin
-        contact_exists = sync_source ? LoopsFieldBaseline.check_contact_existence_and_load_baselines(email_normalized: email_normalized) : true
-        rescue LoopsService::ApiError => e
-          # Mark envelopes as failed if preflight check fails (e.g., invalid email)
+          contact_exists = sync_source ? LoopsFieldBaseline.check_contact_existence_and_load_baselines(email_normalized: email_normalized) : true
+        rescue => e
           Rails.logger.error("LoopsDispatchWorker: Preflight check failed for #{email_normalized}: #{e.class} - #{e.message}")
-          ApplicationRecord.transaction do
-            envelopes.each do |envelope|
-              envelope.update_columns(
-                status: :failed,
-                error: {
-                  message: e.message,
-                  class: e.class.name,
-                  stage: "preflight_check",
-                  occurred_at: Time.current.iso8601
-                },
-                updated_at: Time.current
-              )
-            end
-          end
-          if e.status_code.between?(400, 499)
-            Rails.logger.warn("LoopsDispatchWorker: Permanent preflight error (HTTP #{e.status_code}) for #{email_normalized}, not retrying: #{e.message}")
-            return true
-          end
-
-          raise
+          record_envelopes_failure(envelopes, email_normalized: email_normalized, error: e, stage: "preflight_check")
+          return true
         end
 
         # Merge envelopes: combine payloads, latest modified_at wins per field
@@ -179,7 +160,7 @@ class LoopsDispatchWorker
 
         if filtered_payload.empty?
           # Nothing to send - mark all as ignored_noop
-          envelopes.each { |e| e.update!(status: :ignored_noop) }
+          envelopes.each { |e| e.update!(status: :ignored_noop, next_attempt_at: nil) }
           return true
         end
 
@@ -188,7 +169,7 @@ class LoopsDispatchWorker
 
         if loops_payload.empty?
           # All fields filtered out by strategy (:upsert skipping nil values)
-          envelopes.each { |e| e.update!(status: :ignored_noop) }
+          envelopes.each { |e| e.update!(status: :ignored_noop, next_attempt_at: nil) }
           return true
         end
 
@@ -210,60 +191,21 @@ class LoopsDispatchWorker
           unless response && response["success"] == true
             error_msg = "Loops API update did not succeed. Response: #{response.inspect}"
             Rails.logger.error("LoopsDispatchWorker: #{error_msg}")
-
-            # Wrap envelope updates in a transaction to ensure they're committed
-            # Use update_columns to bypass validations and ensure persistence
-            ApplicationRecord.transaction do
-            envelopes.each do |envelope|
-                envelope.update_columns(
-                status: :failed,
-                error: {
-                  message: error_msg,
-                  response: response,
-                  loops_payload_sent: loops_payload,  # Store what was actually sent
-                  occurred_at: Time.current.iso8601
-                  },
-                  updated_at: Time.current
-              )
-              end
-            end
-            # Raise exception after ensuring envelopes are marked as failed
             raise StandardError.new(error_msg)
           end
         rescue => e
-          # Mark envelopes as failed and store full error details in DB for debugging
           Rails.logger.error("LoopsDispatchWorker: Error updating Loops contact: #{e.class} - #{e.message}")
           Rails.logger.error("LoopsDispatchWorker: Error backtrace: #{e.backtrace.first(5).join("\n")}")
 
-          # Mark envelopes as failed and store full error details in DB for debugging
-          error_hash = {
-            message: e.message,
-            class: e.class.name,
-            loops_payload_sent: loops_payload,  # Store what was actually sent
-            backtrace: e.backtrace.first(10),  # Store backtrace for debugging
-            occurred_at: Time.current.iso8601
-          }
-          # Include response if available (e.g., when error comes from unsuccessful API response)
-          error_hash[:response] = response if defined?(response) && response
-
-          ApplicationRecord.transaction do
-            envelopes.each do |envelope|
-              envelope.update_columns(
-                status: :failed,
-                error: error_hash,
-                updated_at: Time.current
-              )
-            end
-          end
-
-          # Don't retry permanent API errors (4xx) — the data is wrong and retrying won't fix it
-          # 429 rate limits are already handled internally by LoopsService
-          if e.is_a?(LoopsService::ApiError) && e.status_code.between?(400, 499)
-            Rails.logger.warn("LoopsDispatchWorker: Permanent API error (HTTP #{e.status_code}) for #{email_normalized}, not retrying: #{e.message}")
-            return true
-          end
-
-          raise
+          record_envelopes_failure(
+            envelopes,
+            email_normalized: email_normalized,
+            error: e,
+            stage: "update_contact",
+            loops_payload_sent: loops_payload,
+            response: defined?(response) ? response : nil
+          )
+          return true
         end
 
         # In DB transaction: update baselines, create audit records, mark envelopes
@@ -460,65 +402,36 @@ class LoopsDispatchWorker
 
             if envelope_sent_fields.any? && envelope_filtered_fields.empty? && !has_validation_warnings
               # All envelope fields were sent successfully, no validation warnings
-              envelope.update!(status: :sent)
+              envelope.update!(status: :sent, next_attempt_at: nil)
             elsif envelope_sent_fields.any? || has_validation_warnings
               # Some fields sent, some filtered, or has validation warnings
-              envelope.update!(status: :partially_sent)
+              envelope.update!(status: :partially_sent, next_attempt_at: nil)
             else
               # All fields filtered (shouldn't happen at this point, but handle it)
-              envelope.update!(status: :ignored_noop)
+              envelope.update!(status: :ignored_noop, next_attempt_at: nil)
             end
           end
         end
       rescue => e
         # Catch any other unexpected errors in the processing pipeline
-        # (errors from update_contact are handled in the inner rescue block)
         Rails.logger.error("LoopsDispatchWorker: Unexpected error processing #{email_normalized}: #{e.class} - #{e.message}")
         Rails.logger.error("LoopsDispatchWorker: Error backtrace: #{e.backtrace.first(10).join("\n")}")
 
-        # Mark envelopes as failed if we have them loaded
-        # Skip if envelopes are already marked as failed (e.g., from preflight check)
         if defined?(envelopes) && envelopes && !envelopes.empty?
-          # Check if envelopes are already marked as failed
-          # Use safe reload that handles deleted records
-          already_failed = envelopes.all? do |e|
+          already_handled = envelopes.all? do |env|
             begin
-              e.reload.status == "failed"
+              env.reload
+              env.status == "failed" || (env.status == "queued" && env.next_attempt_at.present? && env.next_attempt_at > Time.current)
             rescue ActiveRecord::RecordNotFound
-              # Envelope was deleted (e.g., in transaction rollback) - skip
               true
             end
           end
 
-          unless already_failed
-            ApplicationRecord.transaction do
-              envelopes.each do |envelope|
-                begin
-                  envelope.update_columns(
-                    status: :failed,
-                    error: {
-                      message: e.message,
-                      class: e.class.name,
-                      stage: "processing",
-                      backtrace: e.backtrace.first(10),
-                      occurred_at: Time.current.iso8601
-                    },
-                    updated_at: Time.current
-                  )
-                rescue ActiveRecord::RecordNotFound
-                  # Envelope was deleted - skip
-                  next
-                end
-              end
-            end
+          unless already_handled
+            record_envelopes_failure(envelopes, email_normalized: email_normalized, error: e, stage: "processing")
           end
         end
-        if e.is_a?(LoopsService::ApiError) && e.status_code.between?(400, 499)
-          Rails.logger.warn("LoopsDispatchWorker: Permanent error (HTTP #{e.status_code}) for #{email_normalized}, not retrying: #{e.message}")
-          return true
-        end
-
-        raise
+        return true
       end
     end
 
@@ -610,7 +523,10 @@ class LoopsDispatchWorker
     end
 
     if loops_payload.empty?
-      envelope.update!(status: envelope.error&.dig("validation_warnings").present? ? :partially_sent : :ignored_noop)
+      envelope.update!(
+        status: envelope.error&.dig("validation_warnings").present? ? :partially_sent : :ignored_noop,
+        next_attempt_at: nil
+      )
       return
     end
 
@@ -662,22 +578,53 @@ class LoopsDispatchWorker
         )
       end
 
-      envelope.update!(status: envelope.error&.dig("validation_warnings").present? ? :partially_sent : :sent)
+      envelope.update!(
+        status: envelope.error&.dig("validation_warnings").present? ? :partially_sent : :sent,
+        next_attempt_at: nil
+      )
     end
   rescue => e
     Rails.logger.error("LoopsDispatchWorker: Self-service envelope #{envelope.id} failed for #{email_normalized}: #{e.class} - #{e.message}")
-    envelope.update_columns(
-      status: :failed,
-      error: (envelope.error || {}).merge(
-        "message" => e.message,
-        "class" => e.class.name,
-        "stage" => "self_service",
-        "loops_payload_sent" => defined?(loops_payload) ? loops_payload : nil,
-        "backtrace" => e.backtrace&.first(10),
-        "occurred_at" => Time.current.iso8601
-      ),
-      updated_at: Time.current
+    will_retry = envelope.record_failure!(
+      error: e,
+      stage: "self_service",
+      loops_payload_sent: defined?(loops_payload) ? loops_payload : nil
     )
+    if will_retry
+      Rails.logger.warn("LoopsDispatchWorker: Scheduled self-service envelope #{envelope.id} for retry (attempt #{envelope.attempt_count}/#{LoopsOutboxEnvelope::MAX_ATTEMPTS}, next at #{envelope.next_attempt_at&.iso8601})")
+    else
+      Rails.logger.warn("LoopsDispatchWorker: Permanently failed self-service envelope #{envelope.id} for #{email_normalized} after attempt #{envelope.attempt_count}")
+    end
+  end
+
+  def record_envelopes_failure(envelopes, email_normalized:, error:, stage:, loops_payload_sent: nil, response: nil)
+    now = Time.current
+    retrying = 0
+    failed = 0
+
+    ApplicationRecord.transaction do
+      envelopes.each do |envelope|
+        begin
+          will_retry = envelope.record_failure!(
+            error: error,
+            stage: stage,
+            loops_payload_sent: loops_payload_sent,
+            response: response,
+            now: now
+          )
+          will_retry ? retrying += 1 : failed += 1
+        rescue ActiveRecord::RecordNotFound
+          next
+        end
+      end
+    end
+
+    if retrying > 0
+      Rails.logger.warn("LoopsDispatchWorker: Scheduled #{retrying} envelope(s) for #{email_normalized} for retry (stage=#{stage})")
+    end
+    if failed > 0
+      Rails.logger.warn("LoopsDispatchWorker: Permanently failed #{failed} envelope(s) for #{email_normalized} (stage=#{stage}): #{error.message}")
+    end
   end
 
   # Merge multiple envelopes: combine payloads, latest modified_at wins per field
