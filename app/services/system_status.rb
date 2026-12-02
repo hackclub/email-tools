@@ -67,7 +67,7 @@ class SystemStatus
     ).count
     failing_sources = active_sources.where("consecutive_failures >= 3").count
 
-    queued_envelopes = LoopsOutboxEnvelope.where(status: "queued")
+    queued_envelopes = LoopsOutboxEnvelope.where(status: %w[queued sending])
     oldest_queued_at = queued_envelopes.minimum(:created_at)
     oldest_queued_age = oldest_queued_at ? (now - oldest_queued_at).round(1) : 0.0
 
@@ -86,7 +86,7 @@ class SystemStatus
     failed_last_hour = failed_last_hour_scope.count
     permanent_failures_last_hour = failed_last_hour_scope.where("error->>'transient' = 'false'").count
     transient_failures_last_hour = LoopsOutboxEnvelope
-      .where(status: %w[queued failed])
+      .where(status: %w[queued sending failed])
       .where("error->>'transient' = 'true'")
       .where("updated_at > ?", now - 1.hour)
       .count

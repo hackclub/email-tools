@@ -9,8 +9,8 @@ require_relative "../lib/email_normalizer"
 #   DEFAULT_MIN_INTERVAL_HOURS (24h).
 # - All Loops API reads go through LoopsService.find_contact (shared global
 #   Redis rate limiter + 429 metrics) and stop early on RateLimitError.
-# - Acquires per-email LoopsWriteLock and skips emails with queued outbox
-#   envelopes so it never races with LoopsDispatchWorker or MassUnsubscribeJob.
+# - Acquires per-email LoopsWriteLock and skips emails with queued or sending
+#   outbox envelopes so it never races with LoopsDispatchWorker.
 # - Respects PrepareLoopsFieldsForOutboxJob::RESERVED_LOOPS_FIELDS for writable
 #   properties while keeping the local `subscribed` baseline fresh for
 #   prioritization. Never writes to Loops.
@@ -40,7 +40,7 @@ class LoopsBaselineReconcilerWorker
   # 1. subscribed=true first (0), unknown subscription state next (1), subscribed=false last (2)
   # 2. oldest last_reconciled_at first (NULLS FIRST)
   # 3. email_normalized ASC for deterministic tie-breaking
-  # Excludes contacts reconciled within `min_interval` and contacts with queued outbox envelopes.
+  # Excludes contacts reconciled within `min_interval` and contacts with queued or sending outbox envelopes.
   def select_candidates(limit:, min_interval:, now: Time.current)
     cutoff = now - min_interval
 
@@ -50,7 +50,7 @@ class LoopsBaselineReconcilerWorker
       WHERE NOT EXISTS (
         SELECT 1 FROM loops_outbox_envelopes e
         WHERE e.email_normalized = b.email_normalized
-          AND e.status = 'queued'
+          AND e.status IN ('queued', 'sending')
       )
       GROUP BY b.email_normalized
       HAVING MAX(b.last_reconciled_at) IS NULL OR MAX(b.last_reconciled_at) <= :cutoff
@@ -123,7 +123,7 @@ class LoopsBaselineReconcilerWorker
 
   def reconcile_contact(email_normalized, summary)
     acquired = LoopsWriteLock.try_with_lock(email_normalized) do
-      if LoopsOutboxEnvelope.queued.for_email(email_normalized).exists?
+      if LoopsOutboxEnvelope.where(status: [ :queued, :sending ]).for_email(email_normalized).exists?
         summary[:skipped_queued] += 1
         next
       end

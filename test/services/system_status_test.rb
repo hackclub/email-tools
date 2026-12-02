@@ -192,6 +192,8 @@ class SystemStatusTest < ActiveSupport::TestCase
     3.times { create_envelope(status: "failed", error: permanent_error, attempt_count: 1) }
     create_envelope(status: "failed", error: transient_error.merge("exhausted" => true), attempt_count: 6)
     2.times { create_envelope(status: "queued", error: transient_error, attempt_count: 2, next_attempt_at: now + 5.minutes) }
+    # In-flight sending envelope also counts as waiting
+    create_envelope(status: "sending", error: {}, attempt_count: 0)
     # Recovered after a transient error: not a current failure
     create_envelope(status: "sent", error: transient_error, attempt_count: 1)
     # Old failures outside the 1h window
@@ -207,6 +209,7 @@ class SystemStatusTest < ActiveSupport::TestCase
     end
 
     dispatch = snapshot["dispatch"]
+    assert_equal 4, dispatch["envelopes_waiting"]
     assert_equal 4, dispatch["failed_last_hour"]
     assert_equal 3, dispatch["permanent_failures_last_hour"]
     assert_equal 3, dispatch["transient_failures_last_hour"]

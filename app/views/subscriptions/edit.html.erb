@@ -75,7 +75,7 @@
         <br>
         <%= entry[:text] %>
         <span class="text-muted" style="font-size: 14px;">
-          <% if entry[:status] == "queued" %>(saving…)
+          <% if entry[:status] == "queued" || entry[:status] == "sending" %>(saving…)
           <% elsif entry[:status] == "failed" %>(failed, please try again)
           <% else %>(<%= entry[:self_service] ? "you, on this page" : "Hack Club" %>)
           <% end %>

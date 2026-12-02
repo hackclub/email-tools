@@ -60,6 +60,15 @@ class LoopsBaselineReconcilerWorkerTest < ActiveSupport::TestCase
       provenance: { "sync_source_type" => "self_service" },
       status: :queued
     )
+    # Subscribed, never reconciled, but has a sending outbox envelope -> excluded
+    create_baseline("sub-sending@example.com", "subscribed", true, last_reconciled_at: nil)
+    LoopsOutboxEnvelope.create!(
+      email_normalized: "sub-sending@example.com",
+      payload: { "firstName" => { "value" => "InFlight", "strategy" => "upsert" } },
+      provenance: { "sync_source_type" => "self_service" },
+      status: :sending,
+      sending_started_at: Time.current
+    )
 
     candidates = @worker.select_candidates(limit: 10, min_interval: 24.hours)
     assert_equal %w[sub-never@example.com sub-old@example.com unknown@example.com unsub@example.com], candidates

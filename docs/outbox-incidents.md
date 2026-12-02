@@ -7,7 +7,7 @@ This document records two historical anomalies in `loops_outbox_envelopes` that 
 ## 1. Legacy Blanked `{}` Outbox Envelopes (Oct 31 – Nov 9, 2026)
 
 ### Summary
-- **Affected rows:** 27 retained `loops_outbox_envelopes` rows created between 2026-10-31 and 2026-11-09 (the tail of a larger earlier set whose older rows have since aged out under the 30-day retention window).
+- **Affected rows:** 27 retained `loops_outbox_envelopes` rows created between 2026-10-31 and 2026-11-09 (an earlier 2026-11-06 check observed 355 blanked rows across 2026-10-07 to 2026-11-02).
 - **Symptom:** Both `payload` and `provenance` are empty JSON objects (`{}`), and the associated contacts have no matching `loops_contact_change_audits`, `loops_field_baselines`, or `loops_list_subscriptions` rows.
 
 ### Analysis
@@ -16,7 +16,7 @@ This document records two historical anomalies in `loops_outbox_envelopes` that 
 - Normal traffic in the same retention window showed zero missing audits for non-blank envelopes.
 
 ### Disposition & Prevention
-- **Disposition:** Closed legacy anomaly. No backfill is possible because the original payloads were erased; the remaining 27 rows age out automatically under `PruneLoopsOutboxWorker` (30-day retention).
+- **Disposition:** Closed legacy anomaly. No backfill is possible because the original payloads were erased. `PruneLoopsOutboxWorker` deletes envelopes older than 30 days whose status is `sent`, `ignored_noop`, `failed`, or `partially_sent` (leaving `queued` and `sending` rows untouched), so blanked rows in terminal statuses are pruned once past the 30-day retention window.
 - **Prevention:**
   - Every contact write path (including profile updates, subscriptions, and `MassUnsubscribeJob`) now routes exclusively through `LoopsOutboxEnvelope` and `LoopsDispatchWorker`.
   - `LoopsOutboxEnvelope` now transitions through a `sending` state with a pre-send `sending_context` snapshot before calling Loops, and `LoopsDispatchWorker#recover_stale_sending_envelopes!` reconciles stale `sending` envelopes against live Loops state so crashes or post-confirm DB errors cannot lose audits.

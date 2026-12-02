@@ -135,17 +135,7 @@ class LoopsDispatchWorker
                                    .to_a
         next if stale.empty?
 
-        self_service_stale, sync_stale = stale.partition(&:self_service?)
-
-        self_service_stale.each do |envelope|
-          outcome = recover_sending_group(email_normalized, [ envelope ])
-          summary[outcome] += 1 if summary.key?(outcome)
-        end
-
-        sync_stale.group_by { |env| env.sending_context&.dig("batch_envelope_ids") || [ env.id ] }.each_value do |group|
-          outcome = recover_sending_group(email_normalized, group)
-          summary[outcome] += group.size if summary.key?(outcome)
-        end
+        recover_sending_envelopes!(email_normalized, stale, summary)
       end
     end
 
@@ -158,9 +148,25 @@ class LoopsDispatchWorker
   attr_accessor :semaphore_jid
 
   def process_email(email_normalized)
-    # Acquire per-email advisory lock (shared with MassUnsubscribeJob via LoopsWriteLock)
+    # Acquire per-email advisory lock so concurrent workers cannot interleave writes
     acquired = LoopsWriteLock.try_with_lock(email_normalized) do
       begin
+        # Because LoopsWriteLock is held for this email, no live worker can be mid-send.
+        # Recover any orphaned `sending` envelopes BEFORE dispatching newer `queued` rows
+        # so a newer write cannot overwrite Loops state and lose the earlier audit.
+        orphaned_sending = LoopsOutboxEnvelope.sending
+                                              .for_email(email_normalized)
+                                              .order(:created_at)
+                                              .to_a
+        if orphaned_sending.any?
+          recovery_summary = { recovered: 0, requeued: 0, errors: 0 }
+          recover_sending_envelopes!(email_normalized, orphaned_sending, recovery_summary)
+          if recovery_summary[:errors] > 0
+            Rails.logger.warn("LoopsDispatchWorker: Deferring queued dispatch for #{email_normalized} until orphaned sending envelope(s) recover")
+            return true
+          end
+        end
+
         # Load all queued envelopes ready for dispatch for this email
         envelopes = LoopsOutboxEnvelope.ready_to_dispatch
                                        .for_email(email_normalized)
@@ -1062,6 +1068,28 @@ class LoopsDispatchWorker
       "changes" => changes,
       "mailing_list_changes" => mailing_list_changes
     }
+  end
+
+  def recover_sending_envelopes!(email_normalized, sending_envelopes, summary = { recovered: 0, requeued: 0, errors: 0 })
+    self_service_sending, sync_sending = sending_envelopes.partition(&:self_service?)
+
+    self_service_sending.each do |envelope|
+      outcome = recover_sending_group(email_normalized, [ envelope ])
+      if outcome == :error
+        summary[:errors] = summary.fetch(:errors, 0) + 1
+      elsif summary.key?(outcome)
+        summary[outcome] += 1
+      end
+    end
+
+    sync_sending.group_by { |env| env.sending_context&.dig("batch_envelope_ids") || [ env.id ] }.each_value do |group|
+      outcome = recover_sending_group(email_normalized, group)
+      if outcome == :error
+        summary[:errors] = summary.fetch(:errors, 0) + group.size
+      elsif summary.key?(outcome)
+        summary[outcome] += group.size
+      end
+    end
   end
 
   def recover_sending_group(email_normalized, group_envelopes)
