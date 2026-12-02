@@ -654,4 +654,110 @@ class LoopsDispatchWorkerMailingListTest < ActiveSupport::TestCase
     assert_equal true, audit.new_loops_value
     assert_equal true, audit.provenance["recovered_from_sending"]
   end
+
+  test "sync never re-adds a list the contact left in Loops once the reconciler recorded it" do
+    LoopsList.create!(loops_list_id: "list_left", name: "List Left")
+    LoopsList.create!(loops_list_id: "list_new", name: "List New")
+
+    # The contact left list_left in Loops (e.g. an unsubscribe link). The
+    # reconciler (or any Loops refresh) records it.
+    LoopsFieldBaseline.seed_list_subscriptions_from_loops_response!(
+      @email_normalized, { "email" => @email_normalized, "mailingLists" => { "list_left" => false } }
+    )
+
+    sent_payloads = []
+    LoopsService.define_singleton_method(:update_contact) do |email:, **kwargs|
+      sent_payloads << kwargs.dup
+      { "success" => true, "id" => "test-request-123" }
+    end
+
+    envelope = LoopsOutboxEnvelope.create!(
+      email_normalized: @email_normalized,
+      payload: {
+        "mailingLists" => {
+          "value" => { "list_left" => true, "list_new" => true },
+          "strategy" => "override",
+          "modified_at" => Time.current.iso8601
+        }
+      },
+      status: :queued,
+      provenance: build_test_provenance,
+      sync_source_id: @sync_source.id
+    )
+
+    LoopsDispatchWorker.new.perform
+
+    assert_equal "sent", envelope.reload.status
+    assert_equal [ { "list_new" => true } ], sent_payloads.map { |p| p[:mailingLists] || p["mailingLists"] }
+    assert_nil LoopsContactChangeAudit.find_by(email_normalized: @email_normalized, field_name: "mailingList:list_left")
+  end
+
+  test "self-service opt-in still works for a list recorded as left in Loops" do
+    LoopsList.create!(loops_list_id: "list_left", name: "List Left", is_public: true)
+    LoopsFieldBaseline.seed_list_subscriptions_from_loops_response!(
+      @email_normalized, { "email" => @email_normalized, "mailingLists" => { "list_left" => false } }
+    )
+    assert LoopsListSubscription.exists?(email_normalized: @email_normalized, list_id: "list_left")
+
+    LoopsService.define_singleton_method(:find_contact) do |email: nil, userId: nil|
+      # Loops drops a list the contact left from mailingLists
+      [ { "id" => "test-contact-id", "email" => email, "subscribed" => true, "mailingLists" => {} } ]
+    end
+    sent_payloads = []
+    LoopsService.define_singleton_method(:update_contact) do |email:, **kwargs|
+      sent_payloads << kwargs.dup
+      { "success" => true, "id" => "test-request-ss" }
+    end
+
+    envelope = LoopsOutboxEnvelope.create!(
+      email_normalized: @email_normalized,
+      payload: {
+        "mailingLists" => { "value" => { "list_left" => true }, "strategy" => "override", "modified_at" => Time.current.iso8601 }
+      },
+      status: :queued,
+      provenance: { "sync_source_type" => LoopsOutboxEnvelope::SELF_SERVICE_SOURCE_TYPE, "purpose" => "subscriptions_update" }
+    )
+
+    LoopsDispatchWorker.new.perform
+
+    assert_equal "sent", envelope.reload.status
+    assert_equal [ { "list_left" => true } ], sent_payloads.map { |p| p[:mailingLists] || p["mailingLists"] }
+    audit = LoopsContactChangeAudit.find_by(email_normalized: @email_normalized, field_name: "mailingList:list_left")
+    assert_not_nil audit
+    assert_equal true, audit.new_loops_value
+    assert audit.is_self_service
+  end
+
+  test "sync never re-adds a list the reconciler saw before the contact left it in Loops" do
+    LoopsList.create!(loops_list_id: "list_left", name: "List Left")
+
+    # Reconciler visit while the contact is still on the list (joined outside this app)
+    LoopsFieldBaseline.seed_list_subscriptions_from_loops_response!(
+      @email_normalized, { "email" => @email_normalized, "mailingLists" => { "list_left" => true } }
+    )
+    # The contact then leaves the list in Loops, which drops it from mailingLists
+    LoopsService.define_singleton_method(:find_contact) do |email: nil, userId: nil|
+      [ { "id" => "test-contact-id", "email" => email, "mailingLists" => {} } ]
+    end
+    sent_payloads = []
+    LoopsService.define_singleton_method(:update_contact) do |email:, **kwargs|
+      sent_payloads << kwargs.dup
+      { "success" => true, "id" => "test-request-123" }
+    end
+
+    envelope = LoopsOutboxEnvelope.create!(
+      email_normalized: @email_normalized,
+      payload: {
+        "mailingLists" => { "value" => { "list_left" => true }, "strategy" => "override", "modified_at" => Time.current.iso8601 }
+      },
+      status: :queued,
+      provenance: build_test_provenance,
+      sync_source_id: @sync_source.id
+    )
+
+    LoopsDispatchWorker.new.perform
+
+    assert_equal "ignored_noop", envelope.reload.status
+    assert_empty sent_payloads
+  end
 end

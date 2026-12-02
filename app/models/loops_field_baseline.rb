@@ -81,33 +81,38 @@ class LoopsFieldBaseline < ApplicationRecord
     seeded_count
   end
 
-  # Seed mailing list subscriptions from Loops contact response
+  # Seed mailing list records from a Loops contact response.
+  #
+  # Records every list Loops reports for the contact, `true` or `false`. A
+  # LoopsListSubscription row means "this email has been on this list", so the
+  # sync pipeline (LoopsDispatchWorker#filter_idempotent_lists and
+  # #add_default_list_if_needed) never re-adds it after the contact leaves.
+  # Self-service opt-outs record the same kind of row. The self-service path
+  # diffs against live Loops instead of this table, so a contact can still opt
+  # back in themselves.
+  #
+  # Loops' contacts/find currently drops a list the contact left instead of
+  # returning `false`, so the protection mostly comes from recording each list
+  # while it is still `true` (LoopsBaselineReconcilerWorker visits every
+  # contact). Recording `false` covers responses that do include it.
+  #
+  # Returns the number of new rows.
   def self.seed_list_subscriptions_from_loops_response!(email_normalized, contact_hash)
     mailing_lists = contact_hash["mailingLists"] || contact_hash[:mailingLists] || {}
     return 0 unless mailing_lists.is_a?(Hash)
 
-    # Extract list IDs where value is true (subscribed)
-    list_ids = mailing_lists.select { |_id, subscribed| subscribed == true }.keys
+    list_ids = mailing_lists.select { |_id, subscribed| subscribed == true || subscribed == false }.keys.map(&:to_s)
     return 0 if list_ids.empty?
 
-    seeded_count = 0
-
-    list_ids.each do |list_id|
-      # Create subscription record if it doesn't exist
-      subscription = LoopsListSubscription.find_or_initialize_by(
-        email_normalized: email_normalized,
-        list_id: list_id
-      )
-
-      # Only save if it's a new record (preserve original subscription time)
-      # subscribed_at is automatically set by database default
-      if subscription.new_record?
-        subscription.save!
-        seeded_count += 1
-      end
-    end
-
-    seeded_count
+    # ON CONFLICT DO NOTHING: existing rows keep their subscribed_at, and a row
+    # created concurrently by the sync or self-service path does not abort the
+    # caller's transaction. subscribed_at comes from the database default.
+    inserted = LoopsListSubscription.insert_all(
+      list_ids.uniq.map { |list_id| { email_normalized: email_normalized, list_id: list_id } },
+      unique_by: :idx_unique_loops_list_subscriptions,
+      returning: [ :id ]
+    )
+    inserted.length
   end
 
   # Generate initial payload for new contacts (userGroup and source fields)

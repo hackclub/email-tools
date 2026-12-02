@@ -13,7 +13,7 @@ class LoopsFieldBaselineMailingListTest < ActiveSupport::TestCase
     LoopsListSubscription.destroy_all
   end
 
-  test "seeds list subscriptions from contact response with mailingLists hash" do
+  test "seeds list records from contact response, including lists the contact left in Loops" do
     contact_hash = {
       "id" => "contact123",
       "email" => @email,
@@ -21,17 +21,42 @@ class LoopsFieldBaselineMailingListTest < ActiveSupport::TestCase
       "mailingLists" => {
         "list1" => true,
         "list2" => true,
-        "list3" => false
+        "list3" => false,
+        "list4" => nil
       }
     }
 
     count = LoopsFieldBaseline.seed_list_subscriptions_from_loops_response!(@email, contact_hash)
 
-    assert_equal 2, count
-    assert_equal 2, LoopsListSubscription.where(email_normalized: @email).count
+    assert_equal 3, count
+    assert_equal 3, LoopsListSubscription.where(email_normalized: @email).count
     assert LoopsListSubscription.exists?(email_normalized: @email, list_id: "list1")
     assert LoopsListSubscription.exists?(email_normalized: @email, list_id: "list2")
-    assert_not LoopsListSubscription.exists?(email_normalized: @email, list_id: "list3")
+    # A `false` list is an opt-out in Loops: recorded so the sync never re-adds it
+    assert LoopsListSubscription.exists?(email_normalized: @email, list_id: "list3")
+    # Non-boolean values are ignored
+    assert_not LoopsListSubscription.exists?(email_normalized: @email, list_id: "list4")
+  end
+
+  test "keeps the original subscribed_at when a list later shows as false" do
+    original = LoopsListSubscription.create!(email_normalized: @email, list_id: "list1", subscribed_at: 30.days.ago)
+
+    count = LoopsFieldBaseline.seed_list_subscriptions_from_loops_response!(@email, { "mailingLists" => { "list1" => false } })
+
+    assert_equal 0, count
+    assert_in_delta original.subscribed_at, original.reload.subscribed_at, 1.0
+    assert_equal 1, LoopsListSubscription.where(email_normalized: @email).count
+  end
+
+  test "an existing row does not abort the caller's transaction" do
+    LoopsListSubscription.create!(email_normalized: @email, list_id: "list1")
+
+    ApplicationRecord.transaction do
+      count = LoopsFieldBaseline.seed_list_subscriptions_from_loops_response!(@email, { "mailingLists" => { "list1" => true, "list2" => false } })
+      assert_equal 1, count
+      # Transaction is still usable afterwards
+      assert_equal 2, LoopsListSubscription.where(email_normalized: @email).count
+    end
   end
 
   test "handles empty mailingLists hash" do

@@ -41,27 +41,59 @@ class LoopsBaselineReconcilerWorkerTest < ActiveSupport::TestCase
     object.define_singleton_method(method_name, original)
   end
 
-  test "select_candidates prioritizes subscribed=true first, then unknown, then subscribed=false, oldest first" do
-    # Unsubscribed, never reconciled
-    create_baseline("unsub@example.com", "subscribed", false, last_reconciled_at: nil)
-    # Unknown subscription status, never reconciled
-    create_baseline("unknown@example.com", "firstName", "Pat", last_reconciled_at: nil)
-    # Subscribed, reconciled 3 days ago
-    create_baseline("sub-old@example.com", "subscribed", true, last_reconciled_at: 3.days.ago)
-    # Subscribed, never reconciled (highest priority: subscribed=true + NULLS FIRST)
-    create_baseline("sub-never@example.com", "subscribed", true, last_reconciled_at: nil)
-    # Subscribed, reconciled 2 hours ago (within 24h min_interval -> excluded)
-    create_baseline("sub-recent@example.com", "subscribed", true, last_reconciled_at: 2.hours.ago)
-    # Subscribed, never reconciled, but has a queued outbox envelope -> excluded
-    create_baseline("sub-queued@example.com", "subscribed", true, last_reconciled_at: nil)
+  def create_contact(email, klass, last_reconciled_at: nil, created_at: nil)
+    value = { subscribed: true, unsubscribed: false }[klass]
+    field, val = value.nil? ? [ "firstName", "Pat" ] : [ "subscribed", value ]
+    baseline = create_baseline(email, field, val, last_reconciled_at: last_reconciled_at)
+    baseline.update_columns(created_at: created_at) if created_at
+    baseline
+  end
+
+  def live_contact_for(email)
+    case email
+    when /\Asub/ then { "email" => email, "subscribed" => true }
+    when /\Aunsub/ then { "email" => email, "subscribed" => false }
+    else { "email" => email }
+    end
+  end
+
+  test "class_quotas give every class a slot and leave the rest to the oldest lane" do
+    assert_equal({ subscribed: 15, unknown: 5, unsubscribed: 2 }, LoopsBaselineReconcilerWorker.class_quotas(50))
+    assert_equal 28, LoopsBaselineReconcilerWorker.oldest_lane_size(50)
+
+    assert_equal({ subscribed: 3, unknown: 1, unsubscribed: 1 }, LoopsBaselineReconcilerWorker.class_quotas(10))
+    assert_equal 5, LoopsBaselineReconcilerWorker.oldest_lane_size(10)
+
+    # Too small for one slot per class: everything goes to the oldest lane
+    assert_equal({ subscribed: 0, unknown: 0, unsubscribed: 0 }, LoopsBaselineReconcilerWorker.class_quotas(2))
+    assert_equal 2, LoopsBaselineReconcilerWorker.oldest_lane_size(2)
+  end
+
+  test "default schedule reconciles a 200k-contact population within the stated window" do
+    # 28 oldest-lane slots x 288 runs/day = 8,064 contacts/day
+    assert_in_delta 24.8, LoopsBaselineReconcilerWorker.full_cycle_days(200_000), 0.1
+    assert_operator LoopsBaselineReconcilerWorker.full_cycle_days(200_000), :<=, LoopsBaselineReconcilerWorker::RECONCILE_WINDOW_DAYS
+    assert_equal Float::INFINITY, LoopsBaselineReconcilerWorker.full_cycle_days(10, limit: 0)
+
+    config = YAML.load_file(Rails.root.join("config/sidekiq.yml"), permitted_classes: [ Symbol ])
+    schedule = (config[:schedule] || config[":schedule"])&.fetch("loops_baseline_reconciler", nil)
+    assert_equal [ "#{LoopsBaselineReconcilerWorker::SCHEDULE_INTERVAL_MINUTES}m" ], schedule&.fetch("every"),
+      "SCHEDULE_INTERVAL_MINUTES must match config/sidekiq.yml"
+  end
+
+  test "select_candidates excludes recent and in-flight contacts and orders by staleness" do
+    create_contact("sub-old@example.com", :subscribed, last_reconciled_at: 3.days.ago)
+    # Never reconciled but just created: staleness counts from created_at, so it queues behind sub-old
+    create_contact("sub-new@example.com", :subscribed)
+    create_contact("sub-recent@example.com", :subscribed, last_reconciled_at: 2.hours.ago)
+    create_contact("sub-queued@example.com", :subscribed)
     LoopsOutboxEnvelope.create!(
       email_normalized: "sub-queued@example.com",
       payload: { "firstName" => { "value" => "New", "strategy" => "upsert" } },
       provenance: { "sync_source_type" => "self_service" },
       status: :queued
     )
-    # Subscribed, never reconciled, but has a sending outbox envelope -> excluded
-    create_baseline("sub-sending@example.com", "subscribed", true, last_reconciled_at: nil)
+    create_contact("sub-sending@example.com", :subscribed)
     LoopsOutboxEnvelope.create!(
       email_normalized: "sub-sending@example.com",
       payload: { "firstName" => { "value" => "InFlight", "strategy" => "upsert" } },
@@ -69,13 +101,79 @@ class LoopsBaselineReconcilerWorkerTest < ActiveSupport::TestCase
       status: :sending,
       sending_started_at: Time.current
     )
+    create_contact("unknown@example.com", :unknown, created_at: 10.days.ago)
+    create_contact("unsub@example.com", :unsubscribed, created_at: 5.days.ago)
 
-    candidates = @worker.select_candidates(limit: 10, min_interval: 24.hours)
-    assert_equal %w[sub-never@example.com sub-old@example.com unknown@example.com unsub@example.com], candidates
+    with_class = @worker.select_candidates_with_class(limit: 10, min_interval: 24.hours)
+    assert_equal [
+      [ "unknown@example.com", :unknown ],
+      [ "unsub@example.com", :unsubscribed ],
+      [ "sub-old@example.com", :subscribed ],
+      [ "sub-new@example.com", :subscribed ]
+    ], with_class
+    assert_equal with_class.map(&:first), @worker.select_candidates(limit: 10, min_interval: 24.hours)
 
-    # Respects batch_size limit
-    limited = @worker.select_candidates(limit: 2, min_interval: 24.hours)
-    assert_equal %w[sub-never@example.com sub-old@example.com], limited
+    # Batch too small for class quotas: oldest lane only
+    assert_equal %w[unknown@example.com unsub@example.com], @worker.select_candidates(limit: 2, min_interval: 24.hours)
+  end
+
+  test "subscribed backlog cannot starve other classes" do
+    # A large, stale subscribed backlog that the old ordering always served first
+    12.times { |i| create_contact("sub#{i}@example.com", :subscribed, created_at: 60.days.ago) }
+    3.times { |i| create_contact("unknown#{i}@example.com", :unknown, created_at: 1.day.ago - i.minutes) }
+    2.times { |i| create_contact("unsub#{i}@example.com", :unsubscribed, created_at: 1.day.ago - i.minutes) }
+
+    classes = @worker.select_candidates_with_class(limit: 10, min_interval: 24.hours).map(&:last)
+    assert_equal 10, classes.size
+    assert_equal 1, classes.count(:unknown)
+    assert_equal 1, classes.count(:unsubscribed)
+    assert_equal 8, classes.count(:subscribed)
+  end
+
+  test "every class advances last_reconciled_at each run and every contact is reconciled within the bound" do
+    30.times { |i| create_contact("sub#{i}@example.com", :subscribed, created_at: 40.days.ago + i.minutes) }
+    30.times { |i| create_contact("unknown#{i}@example.com", :unknown, created_at: 20.days.ago + i.minutes) }
+    6.times { |i| create_contact("unsub#{i}@example.com", :unsubscribed, created_at: 10.days.ago + i.minutes) }
+    total = 66
+    limit = 10
+    max_runs = (total.to_f / LoopsBaselineReconcilerWorker.oldest_lane_size(limit)).ceil
+    patterns = { subscribed: "sub%", unknown: "unknown%", unsubscribed: "unsub%" }
+
+    runs = 0
+    with_stub(LoopsService, :find_contact, ->(email:) { [ live_contact_for(email) ] }) do
+      while LoopsFieldBaseline.where(last_reconciled_at: nil).exists? && runs < max_runs
+        runs += 1
+        pending_classes = patterns.select do |_klass, pattern|
+          LoopsFieldBaseline.where("email_normalized LIKE ?", pattern).where(last_reconciled_at: nil).exists?
+        end.keys
+
+        summary = travel(runs * LoopsBaselineReconcilerWorker::SCHEDULE_INTERVAL_MINUTES.minutes) { @worker.perform(limit, 24) }
+
+        pending_classes.each do |klass|
+          assert_operator summary[:checked_by_class][klass], :>, 0, "run #{runs}: class #{klass} did not advance"
+        end
+      end
+    end
+
+    assert_equal 0, LoopsFieldBaseline.where(last_reconciled_at: nil).count, "all contacts reconciled within #{max_runs} runs"
+    assert_operator runs, :<=, max_runs
+    # Classes are stable (unknown contacts have no `subscribed` in Loops)
+    assert_equal 30, LoopsFieldBaseline.where(field_name: "subscribed", last_sent_value: true).count
+  end
+
+  test "window_report summarizes classes and the projected cycle" do
+    create_contact("sub@example.com", :subscribed, last_reconciled_at: 2.days.ago)
+    create_contact("unknown@example.com", :unknown)
+    create_contact("unsub@example.com", :unsubscribed)
+
+    report = LoopsBaselineReconcilerWorker.window_report
+    assert_equal 3, report[:total_contacts]
+    assert_equal 1, report[:classes][:subscribed][:contacts]
+    assert_equal 1, report[:classes][:subscribed][:reconciled]
+    assert_equal 0, report[:classes][:unknown][:reconciled]
+    assert_equal 1, report[:classes][:unsubscribed][:contacts]
+    assert_equal 28, report[:oldest_lane_size]
+    assert report[:within_window]
   end
 
   test "reconciles drifted, added, and cleared writable fields while respecting reserved/system fields" do
@@ -125,9 +223,9 @@ class LoopsBaselineReconcilerWorkerTest < ActiveSupport::TestCase
     # All baselines have last_reconciled_at stamped
     assert baselines.values.all? { |b| b.last_reconciled_at.present? }
 
-    # Live mailing list subscription seeded
+    # Live mailing lists recorded, including the one the contact left in Loops
     assert LoopsListSubscription.exists?(email_normalized: email, list_id: "list_abc")
-    assert_not LoopsListSubscription.exists?(email_normalized: email, list_id: "list_off")
+    assert LoopsListSubscription.exists?(email_normalized: email, list_id: "list_off")
   end
 
   test "skips contacts currently locked by LoopsWriteLock" do

@@ -33,12 +33,12 @@ class LoopsFieldBaselineExistingContactSeedingTest < ActiveSupport::TestCase
       assert_equal true, result
     end
 
-    # Should seed mailing list subscriptions
+    # Should record every list Loops reports, including list3 the contact left
     subscriptions = LoopsListSubscription.where(email_normalized: @email_normalized)
-    assert_equal 2, subscriptions.count, "Should seed 2 subscriptions (list1 and list2, not list3)"
+    assert_equal 3, subscriptions.count, "Should record list1, list2 and the left list3"
     assert LoopsListSubscription.exists?(email_normalized: @email_normalized, list_id: "list1")
     assert LoopsListSubscription.exists?(email_normalized: @email_normalized, list_id: "list2")
-    assert_not LoopsListSubscription.exists?(email_normalized: @email_normalized, list_id: "list3")
+    assert LoopsListSubscription.exists?(email_normalized: @email_normalized, list_id: "list3")
   end
 
   test "does not create duplicate subscriptions when seeding multiple times" do
