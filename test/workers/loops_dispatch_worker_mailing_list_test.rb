@@ -591,17 +591,14 @@ class LoopsDispatchWorkerMailingListTest < ActiveSupport::TestCase
     end
   end
 
-  test "handles audit log creation failure gracefully without losing subscription" do
-    # This test verifies that if audit log creation fails,
-    # the subscription is still created and the error is logged
-
+  test "leaves envelope in sending and recovers both subscription and audit when audit creation fails" do
     LoopsList.create!(loops_list_id: "list1", name: "List 1")
 
     LoopsService.define_singleton_method(:update_contact) do |email:, **kwargs|
       { "success" => true, "id" => "test-request-123" }
     end
 
-    # Mock audit log creation to fail
+    # Mock audit log creation to fail on the initial dispatch
     original_create = LoopsContactChangeAudit.method(:create!)
     LoopsContactChangeAudit.define_singleton_method(:create!) do |**kwargs|
       if kwargs[:field_name]&.start_with?("mailingList:")
@@ -626,26 +623,35 @@ class LoopsDispatchWorkerMailingListTest < ActiveSupport::TestCase
 
     worker = LoopsDispatchWorker.new
 
-    # Should not raise exception - subscription should be created despite audit failure
-    assert_nothing_raised do
-      worker.perform
+    begin
+      assert_nothing_raised do
+        worker.perform
+      end
+
+      # Transaction rolled back: envelope stays in `sending` (not `sent`) so audit is not lost
+      assert_equal "sending", envelope.reload.status
+      assert_not_nil envelope.sending_started_at
+      assert_nil LoopsListSubscription.find_by(email_normalized: @email_normalized, list_id: "list1")
+      assert_nil LoopsContactChangeAudit.find_by(email_normalized: @email_normalized, field_name: "mailingList:list1")
+    ensure
+      LoopsContactChangeAudit.define_singleton_method(:create!, original_create)
     end
 
-    # Verify subscription was created despite audit log failure
-    subscription = LoopsListSubscription.find_by(
-      email_normalized: @email_normalized,
-      list_id: "list1"
-    )
-    assert_not_nil subscription, "Subscription should be created even if audit log fails"
+    # Once DB recovers and Loops reflects the subscription, recovery sweep writes both
+    LoopsService.stub(:find_contact, ->(email:) { [ { "email" => email, "mailingLists" => { "list1" => true } } ] }) do
+      envelope.update_column(:sending_started_at, 10.minutes.ago)
+      summary = worker.recover_stale_sending_envelopes!
+      assert_equal 1, summary[:recovered]
+    end
 
-    # Verify audit log was NOT created (because we made it fail)
-    audit = LoopsContactChangeAudit.find_by(
-      email_normalized: @email_normalized,
-      field_name: "mailingList:list1"
-    )
-    assert_nil audit, "Audit log should not exist because creation failed"
+    assert_equal "sent", envelope.reload.status
+    assert_nil envelope.sending_started_at
+    assert_nil envelope.sending_context
+    assert_not_nil LoopsListSubscription.find_by(email_normalized: @email_normalized, list_id: "list1")
 
-    # Restore original method
-    LoopsContactChangeAudit.define_singleton_method(:create!, original_create)
+    audit = LoopsContactChangeAudit.find_by(email_normalized: @email_normalized, field_name: "mailingList:list1")
+    assert_not_nil audit
+    assert_equal true, audit.new_loops_value
+    assert_equal true, audit.provenance["recovered_from_sending"]
   end
 end

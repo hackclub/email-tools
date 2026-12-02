@@ -1450,6 +1450,203 @@ class LoopsDispatchWorkerTest < ActiveSupport::TestCase
     end
   end
 
+  test "crash after Loops confirms self-service write leaves envelope sending and recovery sweep writes missing audit" do
+    email = "crash-self-service@example.com"
+    envelope = LoopsOutboxEnvelope.create!(
+      email_normalized: email,
+      payload: {
+        "firstName" => { "value" => "Zach", "strategy" => "upsert", "modified_at" => Time.current.iso8601 }
+      },
+      provenance: {
+        "sync_source_type" => LoopsOutboxEnvelope::SELF_SERVICE_SOURCE_TYPE,
+        "purpose" => "profile_update",
+        "initiated_by" => "user"
+      },
+      status: :queued
+    )
+
+    # Simulated live Loops contact state
+    live_contact = { "email" => email, "firstName" => "John" }
+
+    original_find_contact = LoopsService.method(:find_contact)
+    original_update_contact = LoopsService.method(:update_contact)
+    original_audit_create = LoopsContactChangeAudit.method(:create!)
+
+    LoopsService.define_singleton_method(:find_contact) { |email:| [ live_contact.dup ] }
+    LoopsService.define_singleton_method(:update_contact) do |email:, **kwargs|
+      # Loops confirms and persists the change
+      live_contact["firstName"] = kwargs[:firstName] if kwargs.key?(:firstName)
+      { "success" => true, "id" => "req-crash-ss" }
+    end
+    # Simulate a crash/DB failure after Loops confirms and before audit commit
+    LoopsContactChangeAudit.define_singleton_method(:create!) do |**_kwargs|
+      raise ActiveRecord::ConnectionNotEstablished, "simulated crash after Loops confirm"
+    end
+
+    begin
+      LoopsDispatchWorker.new.perform
+
+      envelope.reload
+      assert_equal "sending", envelope.status, "Confirmed write must remain in sending on post-confirm failure"
+      assert_not_nil envelope.sending_started_at
+      assert_equal({ "firstName" => "Zach" }, envelope.sending_context["loops_payload"])
+      assert_equal 0, LoopsContactChangeAudit.where(email_normalized: email).count
+    ensure
+      LoopsContactChangeAudit.define_singleton_method(:create!, original_audit_create)
+    end
+
+    # Age the sending envelope past STALE_SENDING_AFTER and run LoopsDispatchWorker#perform
+    # (which invokes recover_stale_sending_envelopes! before dispatch)
+    begin
+      envelope.update_column(:sending_started_at, 10.minutes.ago)
+      LoopsDispatchWorker.new.perform
+
+      envelope.reload
+      assert_equal "sent", envelope.status
+      assert_nil envelope.sending_started_at
+      assert_nil envelope.sending_context
+
+      audit = LoopsContactChangeAudit.where(email_normalized: email, field_name: "firstName").last
+      assert_not_nil audit, "Recovery sweep must write the missing audit instead of losing it to ignored_noop"
+      assert_equal "John", audit.former_loops_value
+      assert_equal "Zach", audit.new_loops_value
+      assert_equal true, audit.is_self_service
+      assert_equal true, audit.provenance["recovered_from_sending"]
+      assert_equal envelope.id, audit.provenance["outbox_envelope_id"]
+
+      baseline = LoopsFieldBaseline.find_by(email_normalized: email, field_name: "firstName")
+      assert_equal "Zach", baseline&.last_sent_value
+    ensure
+      LoopsService.define_singleton_method(:find_contact, original_find_contact)
+      LoopsService.define_singleton_method(:update_contact, original_update_contact)
+      LoopsOutboxEnvelope.where(email_normalized: email).delete_all
+      LoopsContactChangeAudit.where(email_normalized: email).delete_all
+      LoopsFieldBaseline.where(email_normalized: email).delete_all
+    end
+  end
+
+  test "crash after Loops confirms sync-source write recovers missing audit on sweep" do
+    LoopsFieldBaseline.create!(
+      email_normalized: @email_normalized,
+      field_name: "field1",
+      last_sent_value: "old_val",
+      last_sent_at: 1.day.ago,
+      expires_at: 89.days.from_now
+    )
+
+    envelope = LoopsOutboxEnvelope.create!(
+      email_normalized: @email_normalized,
+      payload: {
+        "field1" => { "value" => "new_val", "strategy" => "upsert", "modified_at" => Time.current.iso8601 }
+      },
+      status: :queued,
+      provenance: build_test_provenance,
+      sync_source_id: @sync_source.id
+    )
+
+    live_contact = { "email" => @email_normalized, "field1" => "old_val" }
+
+    original_find_contact = LoopsService.method(:find_contact)
+    original_update_contact = LoopsService.method(:update_contact)
+    original_audit_create = LoopsContactChangeAudit.method(:create!)
+
+    LoopsService.define_singleton_method(:find_contact) { |email:| [ live_contact.dup ] }
+    LoopsService.define_singleton_method(:update_contact) do |email:, **kwargs|
+      val = kwargs.key?(:field1) ? kwargs[:field1] : kwargs["field1"]
+      live_contact["field1"] = val unless val.nil?
+      { "success" => true, "id" => "req-crash-sync" }
+    end
+    LoopsContactChangeAudit.define_singleton_method(:create!) do |**_kwargs|
+      raise ActiveRecord::StatementInvalid, "simulated DB crash after Loops confirm"
+    end
+
+    begin
+      LoopsDispatchWorker.new.perform
+
+      envelope.reload
+      assert_equal "sending", envelope.status
+      assert_equal 0, LoopsContactChangeAudit.where(email_normalized: @email_normalized).count
+    ensure
+      LoopsContactChangeAudit.define_singleton_method(:create!, original_audit_create)
+    end
+
+    begin
+      envelope.update_column(:sending_started_at, 10.minutes.ago)
+      summary = LoopsDispatchWorker.recover_stale_sending_envelopes!
+      assert_equal 1, summary[:recovered]
+
+      envelope.reload
+      assert_equal "sent", envelope.status
+      assert_nil envelope.sending_started_at
+      assert_nil envelope.sending_context
+
+      audit = LoopsContactChangeAudit.where(email_normalized: @email_normalized, field_name: "field1").last
+      assert_not_nil audit
+      assert_equal "old_val", audit.former_loops_value
+      assert_equal "new_val", audit.new_loops_value
+      assert_equal true, audit.provenance["recovered_from_sending"]
+      assert_equal envelope.id, audit.provenance["outbox_envelope_id"]
+    ensure
+      LoopsService.define_singleton_method(:find_contact, original_find_contact)
+      LoopsService.define_singleton_method(:update_contact, original_update_contact)
+    end
+  end
+
+  test "stale sending envelope is requeued when crash occurred before Loops applied the write" do
+    email = "crash-before-loops@example.com"
+    envelope = LoopsOutboxEnvelope.create!(
+      email_normalized: email,
+      payload: {
+        "firstName" => { "value" => "Zach", "strategy" => "upsert", "modified_at" => Time.current.iso8601 }
+      },
+      provenance: {
+        "sync_source_type" => LoopsOutboxEnvelope::SELF_SERVICE_SOURCE_TYPE,
+        "purpose" => "profile_update",
+        "initiated_by" => "user"
+      },
+      status: :sending,
+      sending_started_at: 10.minutes.ago,
+      sending_context: {
+        "self_service" => true,
+        "loops_payload" => { "firstName" => "Zach" },
+        "changes" => [ { "field_name" => "firstName", "former" => "John", "new" => "Zach", "strategy" => "upsert" } ]
+      }
+    )
+
+    update_calls = []
+    original_find_contact = LoopsService.method(:find_contact)
+    original_update_contact = LoopsService.method(:update_contact)
+
+    LoopsService.define_singleton_method(:find_contact) do |email:|
+      # Loops still has the old value (write never landed before crash)
+      [ { "email" => email, "firstName" => "John" } ]
+    end
+    LoopsService.define_singleton_method(:update_contact) do |email:, **kwargs|
+      update_calls << { email: email, kwargs: kwargs }
+      { "success" => true, "id" => "req-after-requeue" }
+    end
+
+    begin
+      LoopsDispatchWorker.new.perform
+
+      # Recovery sweep requeued it, and the dispatch loop in perform immediately sent it
+      assert_equal 1, update_calls.length
+      assert_equal "Zach", update_calls.first[:kwargs][:firstName]
+      assert_equal "sent", envelope.reload.status
+
+      audit = LoopsContactChangeAudit.where(email_normalized: email, field_name: "firstName").last
+      assert_not_nil audit
+      assert_equal "John", audit.former_loops_value
+      assert_equal "Zach", audit.new_loops_value
+    ensure
+      LoopsService.define_singleton_method(:find_contact, original_find_contact)
+      LoopsService.define_singleton_method(:update_contact, original_update_contact)
+      LoopsOutboxEnvelope.where(email_normalized: email).delete_all
+      LoopsContactChangeAudit.where(email_normalized: email).delete_all
+      LoopsFieldBaseline.where(email_normalized: email).delete_all
+    end
+  end
+
   private
 
   # Helper to ensure worker can acquire semaphore for testing

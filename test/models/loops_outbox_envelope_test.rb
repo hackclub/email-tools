@@ -105,4 +105,33 @@ class LoopsOutboxEnvelopeTest < ActiveSupport::TestCase
     assert_equal [ "bad_list" ], envelope.error.dig("validation_warnings", "invalid_list_ids")
     assert_equal "email_blocked", envelope.error["category"]
   end
+
+  test "stale_sending scope selects only sending envelopes older than cutoff" do
+    now = Time.current
+    fresh_sending = create_envelope(status: :sending, sending_started_at: now - 1.minute)
+    stale_sending = create_envelope(status: :sending, sending_started_at: now - 10.minutes)
+    queued_old = create_envelope(status: :queued)
+    queued_old.update_column(:updated_at, now - 10.minutes)
+
+    stale_ids = LoopsOutboxEnvelope.for_email(@email).stale_sending(now - 5.minutes).pluck(:id)
+
+    assert_equal [ stale_sending.id ], stale_ids
+    assert_not_includes stale_ids, fresh_sending.id
+    assert_not_includes stale_ids, queued_old.id
+  end
+
+  test "record_failure! clears sending_started_at and sending_context" do
+    envelope = create_envelope(
+      status: :sending,
+      sending_started_at: Time.current,
+      sending_context: { "loops_payload" => { "firstName" => "Jane" } }
+    )
+
+    envelope.record_failure!(error: LoopsService::ApiError.new(503, '{"message":"Service Unavailable"}'), stage: "update_contact")
+    envelope.reload
+
+    assert_equal "queued", envelope.status
+    assert_nil envelope.sending_started_at
+    assert_nil envelope.sending_context
+  end
 end

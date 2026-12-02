@@ -137,7 +137,7 @@ class SubscriptionsController < ApplicationController
 
   # Self-service changes still waiting for LoopsDispatchWorker, oldest first
   def pending_envelopes(email_normalized)
-    LoopsOutboxEnvelope.queued
+    LoopsOutboxEnvelope.where(status: [ :queued, :sending ])
                        .self_service
                        .for_email(email_normalized)
                        .for_purpose(PURPOSE)
@@ -179,7 +179,7 @@ class SubscriptionsController < ApplicationController
   def change_log(email_normalized)
     entries = LoopsOutboxEnvelope.self_service.for_email(email_normalized)
       .for_purpose(PURPOSE)
-      .where(status: [ :queued, :failed ])
+      .where(status: [ :queued, :sending, :failed ])
       .order(created_at: :desc).limit(CHANGE_LOG_LIMIT)
       .map { |envelope| { at: envelope.created_at, status: envelope.status, text: describe_envelope(envelope), self_service: true } }
 

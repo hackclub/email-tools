@@ -4,6 +4,7 @@ class LoopsOutboxEnvelope < ApplicationRecord
   # PostgreSQL enum - no integer mapping needed, PostgreSQL handles it
   enum :status, {
     queued: "queued",
+    sending: "sending",
     sent: "sent",
     ignored_noop: "ignored_noop",
     failed: "failed",
@@ -13,12 +14,17 @@ class LoopsOutboxEnvelope < ApplicationRecord
   MAX_ATTEMPTS = 6
   BASE_BACKOFF_SECONDS = 30
   MAX_BACKOFF_SECONDS = 1800 # 30 minutes
+  STALE_SENDING_AFTER = 5.minutes
 
   validates :email_normalized, :payload, :provenance, presence: true
   validates :status, presence: true
   validates :attempt_count, numericality: { only_integer: true, greater_than_or_equal_to: 0 }
 
   scope :queued, -> { where(status: :queued) }
+  scope :sending, -> { where(status: :sending) }
+  scope :stale_sending, ->(cutoff = STALE_SENDING_AFTER.ago) {
+    sending.where("COALESCE(sending_started_at, updated_at) < ?", cutoff)
+  }
   scope :sent, -> { where(status: :sent) }
   scope :failed, -> { where(status: :failed) }
   scope :for_email, ->(email) { where(email_normalized: email) }
@@ -84,6 +90,8 @@ class LoopsOutboxEnvelope < ApplicationRecord
       status: new_status,
       attempt_count: new_attempt_count,
       next_attempt_at: new_next_attempt_at,
+      sending_started_at: nil,
+      sending_context: nil,
       error: error_hash,
       updated_at: now
     )

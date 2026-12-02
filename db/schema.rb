@@ -10,14 +10,14 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_01_010001) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_02_000000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
   enable_extension "pg_trgm"
 
   # Custom types defined in this database.
   # Note that some types may not work with other database engines. Be careful if changing database.
-  create_enum "loops_outbox_envelope_status", ["queued", "sent", "ignored_noop", "failed", "partially_sent"]
+  create_enum "loops_outbox_envelope_status", ["queued", "sent", "ignored_noop", "failed", "partially_sent", "sending"]
   create_enum "sync_source_deleted_reason", ["disappeared", "manual", "ignored_pattern"]
 
   create_table "authenticated_sessions", force: :cascade do |t|
@@ -134,6 +134,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_01_010001) do
     t.datetime "next_attempt_at"
     t.jsonb "payload", null: false
     t.jsonb "provenance", default: {}, null: false
+    t.jsonb "sending_context"
+    t.datetime "sending_started_at"
     t.enum "status", default: "queued", null: false, enum_type: "loops_outbox_envelope_status"
     t.bigint "sync_source_id"
     t.datetime "updated_at", null: false
