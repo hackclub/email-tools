@@ -182,7 +182,7 @@ class ProfileUpdateController < ApplicationController
 
   # Self-service profile changes still waiting for LoopsDispatchWorker, oldest first
   def pending_envelopes(email_normalized)
-    LoopsOutboxEnvelope.where(status: [ :queued, :sending ])
+    LoopsOutboxEnvelope.in_flight
                        .self_service
                        .for_email(email_normalized)
                        .for_purpose(PURPOSE)

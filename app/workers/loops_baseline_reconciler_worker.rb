@@ -123,7 +123,7 @@ class LoopsBaselineReconcilerWorker
 
   def reconcile_contact(email_normalized, summary)
     acquired = LoopsWriteLock.try_with_lock(email_normalized) do
-      if LoopsOutboxEnvelope.where(status: [ :queued, :sending ]).for_email(email_normalized).exists?
+      if LoopsOutboxEnvelope.in_flight.for_email(email_normalized).exists?
         summary[:skipped_queued] += 1
         next
       end

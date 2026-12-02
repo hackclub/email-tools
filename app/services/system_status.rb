@@ -67,7 +67,7 @@ class SystemStatus
     ).count
     failing_sources = active_sources.where("consecutive_failures >= 3").count
 
-    queued_envelopes = LoopsOutboxEnvelope.where(status: %w[queued sending])
+    queued_envelopes = LoopsOutboxEnvelope.in_flight
     oldest_queued_at = queued_envelopes.minimum(:created_at)
     oldest_queued_age = oldest_queued_at ? (now - oldest_queued_at).round(1) : 0.0
 

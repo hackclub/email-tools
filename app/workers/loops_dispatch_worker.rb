@@ -120,7 +120,7 @@ class LoopsDispatchWorker
   # marks the envelopes sent, or requeues them if Loops does not reflect the write.
   def recover_stale_sending_envelopes!(stale_after: LoopsOutboxEnvelope::STALE_SENDING_AFTER)
     cutoff = Time.current - stale_after
-    summary = { recovered: 0, requeued: 0 }
+    summary = { recovered: 0, requeued: 0, errors: 0 }
 
     emails = LoopsOutboxEnvelope.stale_sending(cutoff)
                                 .distinct
@@ -1070,14 +1070,14 @@ class LoopsDispatchWorker
     }
   end
 
-  def recover_sending_envelopes!(email_normalized, sending_envelopes, summary = { recovered: 0, requeued: 0, errors: 0 })
+  def recover_sending_envelopes!(email_normalized, sending_envelopes, summary)
     self_service_sending, sync_sending = sending_envelopes.partition(&:self_service?)
 
     self_service_sending.each do |envelope|
       outcome = recover_sending_group(email_normalized, [ envelope ])
       if outcome == :error
-        summary[:errors] = summary.fetch(:errors, 0) + 1
-      elsif summary.key?(outcome)
+        summary[:errors] += 1
+      else
         summary[outcome] += 1
       end
     end
@@ -1085,8 +1085,8 @@ class LoopsDispatchWorker
     sync_sending.group_by { |env| env.sending_context&.dig("batch_envelope_ids") || [ env.id ] }.each_value do |group|
       outcome = recover_sending_group(email_normalized, group)
       if outcome == :error
-        summary[:errors] = summary.fetch(:errors, 0) + group.size
-      elsif summary.key?(outcome)
+        summary[:errors] += group.size
+      else
         summary[outcome] += group.size
       end
     end

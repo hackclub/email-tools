@@ -22,6 +22,8 @@ class LoopsOutboxEnvelope < ApplicationRecord
 
   scope :queued, -> { where(status: :queued) }
   scope :sending, -> { where(status: :sending) }
+  # Queued or mid-send: changes Loops has not yet confirmed
+  scope :in_flight, -> { where(status: [ :queued, :sending ]) }
   scope :stale_sending, ->(cutoff = STALE_SENDING_AFTER.ago) {
     sending.where("COALESCE(sending_started_at, updated_at) < ?", cutoff)
   }
