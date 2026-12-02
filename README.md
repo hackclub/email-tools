@@ -71,10 +71,65 @@ WAREHOUSE_LOOPS_AUDIENCE_READONLY_URL=
 LOOPS_ALT_UNSUBSCRIBE_RESULTS_TRANSACTIONAL_ID=
 # required - Transactional email ID for sending OTP codes
 LOOPS_OTP_TRANSACTIONAL_ID=
+# optional - Loops requests per second Email Tools may send, a whole number from 1 to 10 (default: 10).
+# Set the same value on the web app and every Sidekiq worker. See "Loops rate limit" below.
+LOOPS_RATE_LIMIT_PER_SECOND=
 
 # must be set on 1 of the sidekiq workers. this will cause that worker to queue cron jobs
 SIDEKIQ_SCHEDULER=1
 ```
+
+## Loops rate limit
+
+Loops allows **10 requests per second per team**, not per API key ([Loops API docs](https://loops.so/docs/api-reference/intro)). Above that it answers HTTP 429. Every Hack Club app that holds a key for the Hack Club Loops team draws on the same 10 req/s, so other apps' traffic can cause 429s here even when Email Tools stays under its own limit.
+
+### How Email Tools limits itself
+
+- Every Loops call goes through one Redis rolling-window limiter (`rate:loops:global`), shared by the web app and all Sidekiq workers.
+- `LOOPS_RATE_LIMIT_PER_SECOND` sets that limiter. The default is 10 (all of Loops' team limit). It must be a whole number from 1 to 10; any other value stops the app at boot.
+- Every process must use the same value, because the limiter compares against its own process's setting. The value is read at boot, so a change takes effect on the next deploy or restart.
+- `LoopsDispatchWorker` runs at most `min(10, LOOPS_RATE_LIMIT_PER_SECOND)` jobs at once.
+- On a 429, Email Tools retries with exponential backoff (up to 5 retries) and logs the attempt. The status page and `/internal-dashboard.json` count 429s for the last hour and last 24 hours (`loops_rate_limited`).
+
+### Shared budget
+
+The team's 10 req/s is split like this:
+
+| Client | Budget |
+| --- | --- |
+| Email Tools (bulk Airtable sync, self-service subscriptions, OTP emails) | `LOOPS_RATE_LIMIT_PER_SECOND` |
+| Every other client below, combined | 10 − `LOOPS_RATE_LIMIT_PER_SECOND` |
+
+The other clients don't coordinate with this limiter. Most of them send transactional email (login codes, notifications) in short bursts, so leave them headroom: set `LOOPS_RATE_LIMIT_PER_SECOND` below 10 in production. If 429s keep showing up on the status page, lower it again. A higher team limit is available from Loops support.
+
+### Clients that share the Hack Club Loops team
+
+Inventory taken on 2026-12-02 from the running deployments' environment variable **names** (values were never read into the inventory) on Hack Club's Coolify servers and Orchard. "Verified" means Loops' key-check endpoint (`GET /api/v1/api-key`) reported the key as the Hack Club team's. Each app uses its own key, but every key that was checked belongs to the same team, so all of them share one budget.
+
+| App (repo) | Loops env vars | Team |
+| --- | --- | --- |
+| Email Tools ([hackclub/email-tools](https://github.com/hackclub/email-tools)), web + 2 Sidekiq workers | `LOOPS_API_KEY`, `LOOPS_OTP_TRANSACTIONAL_ID`, `LOOPS_ALT_UNSUBSCRIBE_RESULTS_TRANSACTIONAL_ID`, `DEFAULT_LOOPS_LIST_ID`, `LOOPS_RATE_LIMIT_PER_SECOND` | Verified |
+| Data warehouse, Dagster `orpheus_engine` ([hackclub/data-warehouse](https://github.com/hackclub/data-warehouse)) | `LOOPS_API_KEY` | Verified |
+| Revoker ([hackclub/revoker](https://github.com/hackclub/revoker)) | `LOOPS_API_KEY`, `LOOPS_REVOKED_TRANSACTIONAL_ID`, `LOOPS_ACTION_NEEDED_TRANSACTIONAL_ID` | Verified |
+| The Carnival ([hackclub/the-carnival](https://github.com/hackclub/the-carnival)) | `LOOPS_API_KEY` | Verified |
+| Blueprint ([hackclub/blueprint](https://github.com/hackclub/blueprint)), web + worker | `LOOPS_API_KEY` | Verified |
+| Shipwrecked ([hackclub/shipwrecked](https://github.com/hackclub/shipwrecked)), app + staging pipeline | `LOOPS_API_KEY` | Verified |
+| Campfire | `LOOPS_API_KEY` | Verified |
+| Blot ([hackclub/blot](https://github.com/hackclub/blot)) | `LOOPS_API_KEY` | Verified |
+| Toriel ([hackclub/toriel](https://github.com/hackclub/toriel)) | `LOOPS_API_KEY` | Verified |
+| Eight more apps from private repos (two share one key) | `LOOPS_API_KEY`, plus app-specific transactional email ID vars | 6 verified, 1 not checked (secret), 1 not verified |
+| NDA ([hackclub/nda](https://github.com/hackclub/nda)) | `LOOPS_API_KEY`, `LOOPS_IMPORT_CHALLENGE_TRANSACTIONAL_ID`, `LOOPS_IMPORT_SETTLED_TRANSACTIONAL_ID`, `LOOPS_IMPORT_REJECTED_TRANSACTIONAL_ID`, `LOOPS_IMPORT_NEEDS_REVIEW_TRANSACTIONAL_ID`, `LOOPS_SIGNATURE_RECEIPT_TRANSACTIONAL_ID`, `LOOPS_COSIGN_REQUEST_TRANSACTIONAL_ID`, `LOOPS_COSIGN_RECEIPT_TRANSACTIONAL_ID` | Verified |
+| Flavortown ([hackclub/flavortown](https://github.com/hackclub/flavortown)), 2 deployments | `LOOPS_API_KEY` | Verified |
+| Loops proxy | `LOOPS_API_KEY` | Verified |
+| Merch ([hackclub/merch](https://github.com/hackclub/merch)) | `LOOPS_API_KEY` | Not checked (secret) |
+| Fallout ([hackclub/fallout](https://github.com/hackclub/fallout)), web + worker | `LOOPS_API_KEY` | Not checked (secret) |
+| Fallen ([hackclub/fallen](https://github.com/hackclub/fallen)) | `LOOPS_API_KEY` | Not checked (secret) |
+| Certificate reviews (Capitol) | `LOOPS_API_KEY`, `LOOPS_APPROVED_ID`, `LOOPS_CHANGES_ID` | Not checked (secret) |
+| Podium auth ([hackclub/podium](https://github.com/hackclub/podium)) | `LOOPS_API_KEY`, `LOOPS_TRANSACTIONAL_ID` | Not checked (secret) |
+| Horizons ([hackclub/horizons](https://github.com/hackclub/horizons)) | `LOOPS_API_KEY`, `LOOPS_TID_SUBMISSION_APPROVED`, `LOOPS_TID_SUBMISSION_DENIED`, `LOOPS_TID_TICKET_QUALIFY` | Not verified |
+| DummiesV2 ([hackclub/DummiesV2](https://github.com/hackclub/DummiesV2)) | `LOOPS_API_KEY` | Not verified |
+
+Only API-key clients are listed: apps that reach Loops through a dashboard login rather than an API key don't use the API budget. Not covered: two Hack Club Coolify servers could not be inspected, and apps hosted elsewhere are not in the table (for example HCB, which reads its Loops key from Rails credentials, `Credentials.fetch(:LOOPS)`; its Loops team was not checked). Other repos whose code calls the Loops API, but with no running deployment holding a Loops key on the inspected servers, include [hcb](https://github.com/hackclub/hcb), [hackathons-backend](https://github.com/hackclub/hackathons-backend), [sprig](https://github.com/hackclub/sprig), [stasis](https://github.com/hackclub/stasis), [stardance](https://github.com/hackclub/stardance), [forge](https://github.com/hackclub/forge), [embassy](https://github.com/hackclub/embassy), [breadcrumb](https://github.com/hackclub/breadcrumb), [jamegam](https://github.com/hackclub/jamegam), [macondo](https://github.com/hackclub/macondo), [marmalade](https://github.com/hackclub/marmalade), [theseus](https://github.com/hackclub/theseus) and [etl-scripts](https://github.com/hackclub/etl-scripts) (a Fivetran Loops connector). Update this table when an app adds or drops a Loops key.
 
 ## To-Do
 

@@ -54,3 +54,12 @@ unless skip_validation
     raise error_message
   end
 end
+
+# Optional: LOOPS_RATE_LIMIT_PER_SECOND (Email Tools' share of the Loops team's
+# 10 req/s budget). Validate it at boot so a bad value fails the deploy instead
+# of the first Loops call.
+unless asset_precompilation?
+  Rails.application.config.after_initialize do
+    LoopsService.rate_limit_per_second
+  end
+end

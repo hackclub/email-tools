@@ -9,15 +9,22 @@ class LoopsDispatchWorker
 
   # Redis semaphore for limiting concurrent jobs
   SEMAPHORE_KEY = "loops_dispatch:semaphore"
-  MAX_CONCURRENT = 10  # Matches LoopsService.rate_limit_rps
+  MAX_CONCURRENT = 10  # Upper bound; the effective cap is max_concurrent
   SEMAPHORE_TTL = 3600  # 1 hour safety net for crashed jobs
 
   BATCH_SIZE = 50  # Process up to 50 emails per run
 
+  # Concurrent dispatch jobs allowed: never more than the Loops requests per
+  # second Email Tools may send (LOOPS_RATE_LIMIT_PER_SECOND), so a lowered
+  # limit doesn't leave extra jobs parked waiting on the rate limiter.
+  def self.max_concurrent
+    [ MAX_CONCURRENT, LoopsService.rate_limit_rps ].min
+  end
+
   def perform
     # Acquire semaphore slot - skip if at limit
     unless acquire_semaphore
-      Rails.logger.debug("LoopsDispatchWorker: Skipping - at concurrency limit (#{self.class.semaphore_count}/#{MAX_CONCURRENT})")
+      Rails.logger.debug("LoopsDispatchWorker: Skipping - at concurrency limit (#{self.class.semaphore_count}/#{self.class.max_concurrent})")
       return 0
     end
 
@@ -75,7 +82,7 @@ class LoopsDispatchWorker
     self.semaphore_jid = jid  # Store for release
 
     # Use Lua script for atomic check-and-add
-    # This ensures we don't exceed MAX_CONCURRENT even with concurrent requests
+    # This ensures we don't exceed max_concurrent even with concurrent requests
     script = <<~LUA
       local key = KEYS[1]
       local jid = ARGV[1]
@@ -93,7 +100,7 @@ class LoopsDispatchWorker
       end
     LUA
 
-    result = redis.eval(script, keys: [ SEMAPHORE_KEY ], argv: [ jid, MAX_CONCURRENT.to_s, SEMAPHORE_TTL.to_s ])
+    result = redis.eval(script, keys: [ SEMAPHORE_KEY ], argv: [ jid, self.class.max_concurrent.to_s, SEMAPHORE_TTL.to_s ])
     result == 1
   rescue => e
     Rails.logger.warn("LoopsDispatchWorker: Failed to acquire semaphore: #{e.message}")

@@ -1082,10 +1082,32 @@ class LoopsDispatchWorkerTest < ActiveSupport::TestCase
     # Verify that the concurrency limit matches LoopsService rate limit
     rate_limit = LoopsService.rate_limit_rps
 
-    # Verify max concurrent matches (or is at least <= rate limit)
-    assert_operator LoopsDispatchWorker::MAX_CONCURRENT, :<=, rate_limit,
+    # Verify the effective concurrency cap never exceeds the rate limit
+    assert_operator LoopsDispatchWorker.max_concurrent, :<=, rate_limit,
                     "Max concurrent should be <= rate limit"
-    assert_equal 10, LoopsDispatchWorker::MAX_CONCURRENT, "Max concurrent should be 10"
+    assert_equal 10, LoopsDispatchWorker::MAX_CONCURRENT, "Max concurrent upper bound should be 10"
+    assert_equal [ 10, rate_limit ].min, LoopsDispatchWorker.max_concurrent
+  end
+
+  test "semaphore cap follows a lowered LOOPS_RATE_LIMIT_PER_SECOND" do
+    redis = Sidekiq.redis { |conn| conn }
+    redis.del(LoopsDispatchWorker::SEMAPHORE_KEY)
+
+    LoopsService.stub(:rate_limit_rps, 3) do
+      assert_equal 3, LoopsDispatchWorker.max_concurrent
+
+      3.times do |i|
+        w = LoopsDispatchWorker.new
+        w.instance_variable_set(:@jid, "lowered-limit-jid-#{i}")
+        assert w.acquire_semaphore, "Should acquire slot #{i} under a 3 req/s limit"
+      end
+
+      extra = LoopsDispatchWorker.new
+      extra.instance_variable_set(:@jid, "lowered-limit-jid-extra")
+      assert_not extra.acquire_semaphore, "4th job should be refused under a 3 req/s limit"
+    end
+  ensure
+    redis&.del(LoopsDispatchWorker::SEMAPHORE_KEY)
   end
 
   test "worker still processes envelopes correctly with throttling enabled" do

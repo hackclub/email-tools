@@ -145,8 +145,69 @@ class LoopsServiceTest < ActiveSupport::TestCase
   test "rate limiting enforces 10 req/sec limit" do
     # This test verifies the rate limiter is configured correctly
     limiter = LoopsService.global_rate_limiter
-    assert_equal 10, limiter.instance_variable_get(:@limit)
-    assert_equal 1.0, limiter.instance_variable_get(:@period)
+    assert_equal 10, limiter.limit
+    assert_equal 1.0, limiter.period
+  end
+
+  test "rate_limit_per_second defaults to Loops' 10 req/s team limit when unset or blank" do
+    assert_equal 10, LoopsService.rate_limit_per_second(nil)
+    assert_equal 10, LoopsService.rate_limit_per_second("")
+    assert_equal 10, LoopsService.rate_limit_per_second("   ")
+  end
+
+  test "rate_limit_per_second accepts whole numbers from 1 to 10" do
+    assert_equal 1, LoopsService.rate_limit_per_second("1")
+    assert_equal 6, LoopsService.rate_limit_per_second(" 6 ")
+    assert_equal 7, LoopsService.rate_limit_per_second("07")
+    assert_equal 10, LoopsService.rate_limit_per_second("10")
+  end
+
+  test "rate_limit_per_second rejects values outside 1..10 or not whole numbers" do
+    [ "0", "-3", "11", "100", "2.5", "abc", "5rps", "1e1" ].each do |bad|
+      error = assert_raises(ArgumentError, "expected #{bad.inspect} to be rejected") do
+        LoopsService.rate_limit_per_second(bad)
+      end
+      assert_match(/LOOPS_RATE_LIMIT_PER_SECOND must be a whole number from 1 to 10/, error.message)
+    end
+  end
+
+  test "global rate limiter uses LOOPS_RATE_LIMIT_PER_SECOND" do
+    original_env = ENV["LOOPS_RATE_LIMIT_PER_SECOND"]
+    original_limiter = LoopsService.instance_variable_get(:@global_rate_limiter)
+
+    ENV["LOOPS_RATE_LIMIT_PER_SECOND"] = "4"
+    LoopsService.instance_variable_set(:@global_rate_limiter, nil)
+
+    assert_equal 4, LoopsService.global_rate_limiter.limit
+    assert_equal 1.0, LoopsService.global_rate_limiter.period
+    assert_equal 4, LoopsService.rate_limit_rps
+    assert_equal 4, LoopsDispatchWorker.max_concurrent
+  ensure
+    if original_env.nil?
+      ENV.delete("LOOPS_RATE_LIMIT_PER_SECOND")
+    else
+      ENV["LOOPS_RATE_LIMIT_PER_SECOND"] = original_env
+    end
+    LoopsService.instance_variable_set(:@global_rate_limiter, original_limiter)
+  end
+
+  test "configured limit caps requests within one second" do
+    limiter = RateLimiter.new(
+      redis: REDIS_FOR_RATE_LIMITING,
+      key: "rate:loops:test-configured-limit",
+      limit: LoopsService.rate_limit_per_second("3"),
+      period: 1.0
+    )
+    REDIS_FOR_RATE_LIMITING.del("rate:loops:test-configured-limit")
+
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    4.times { limiter.acquire! }
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+    assert_operator elapsed, :>=, 0.9, "4th request should wait for the 1-second window at 3 req/s"
+  ensure
+    REDIS_FOR_RATE_LIMITING.del("rate:loops:test-configured-limit")
+    REDIS_FOR_RATE_LIMITING.del("rate:loops:test-configured-limit:seq")
   end
 
   test "retries with exponential backoff on 429 response" do

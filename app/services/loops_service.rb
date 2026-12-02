@@ -7,20 +7,52 @@ class LoopsService
     ENV.fetch("LOOPS_API_KEY")
   end
 
-  # Get the global rate limiter (lazy initialization)
-  # Global: 10 requests per second
+  # Loops allows 10 requests per second per *team*, not per API key
+  # (https://loops.so/docs/api-reference/intro). Every Hack Club app with a key
+  # from the same Loops team draws on that one budget; see "Loops rate limit" in
+  # README.md.
+  LOOPS_TEAM_RATE_LIMIT_PER_SECOND = 10
+  DEFAULT_RATE_LIMIT_PER_SECOND = LOOPS_TEAM_RATE_LIMIT_PER_SECOND
+  RATE_LIMIT_ENV_VAR = "LOOPS_RATE_LIMIT_PER_SECOND"
+
+  # Requests per second Email Tools may send to Loops, from
+  # LOOPS_RATE_LIMIT_PER_SECOND. Blank or unset means the default (10). Any
+  # other value must be a whole number from 1 to 10; anything else raises
+  # ArgumentError so a typo fails the boot instead of silently using the
+  # whole team budget.
+  def self.rate_limit_per_second(value = ENV[RATE_LIMIT_ENV_VAR])
+    return DEFAULT_RATE_LIMIT_PER_SECOND if value.nil? || value.to_s.strip.empty?
+
+    parsed = begin
+      Integer(value.to_s.strip, 10)
+    rescue ArgumentError, TypeError
+      nil
+    end
+
+    unless parsed && parsed >= 1 && parsed <= LOOPS_TEAM_RATE_LIMIT_PER_SECOND
+      raise ArgumentError,
+            "#{RATE_LIMIT_ENV_VAR} must be a whole number from 1 to #{LOOPS_TEAM_RATE_LIMIT_PER_SECOND} " \
+            "(Loops' per-team limit), got #{value.to_s.inspect}"
+    end
+
+    parsed
+  end
+
+  # Get the global rate limiter (lazy initialization). The Redis key is shared
+  # by every Email Tools process (web and all Sidekiq workers), so they must all
+  # run with the same LOOPS_RATE_LIMIT_PER_SECOND.
   def self.global_rate_limiter
     @global_rate_limiter ||= RateLimiter.new(
       redis: REDIS_FOR_RATE_LIMITING,
       key: "rate:loops:global",
-      limit: 10,
+      limit: rate_limit_per_second,
       period: 1.0
     )
   end
 
   # Get the configured rate limit (requests per second)
   def self.rate_limit_rps
-    global_rate_limiter.instance_variable_get(:@limit)
+    global_rate_limiter.limit
   end
 
   class RateLimitError < StandardError
@@ -151,7 +183,7 @@ class LoopsService
     end
 
     def make_request(method, url, body: nil, max_retries: 5, retry_count: 0)
-      # Apply global rate limiting (10 req/sec)
+      # Apply global rate limiting (LOOPS_RATE_LIMIT_PER_SECOND, default 10 req/sec)
       global_rate_limiter.acquire!
 
       initial_backoff = 0.5

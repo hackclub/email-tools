@@ -2,6 +2,8 @@
 # Guarantees: no more than `limit` events in any `period` window.
 
 class RateLimiter
+  attr_reader :limit, :period
+
   # redis: a Redis connection or pool
   # key:   unique bucket name, e.g. "rate:my_api"
   # limit: max events per window
