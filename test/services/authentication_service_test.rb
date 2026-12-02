@@ -22,6 +22,14 @@ class AuthenticationServiceTest < ActiveSupport::TestCase
     AuthenticatedSession.where(email_normalized: @email_normalized).delete_all
   end
 
+  # Zach chose 4-digit OTPs on purpose. Brute force is limited
+  # by MAX_OTP_ATTEMPTS, MAX_OTP_REQUESTS_PER_HOUR and expiry, not by code
+  # length. Don't change OTP_LENGTH without his sign-off.
+  test "OTP codes stay 4 digits" do
+    assert_equal 4, AuthenticationService::OTP_LENGTH
+    assert_equal 5, AuthenticationService::MAX_OTP_ATTEMPTS
+  end
+
   test "generate_otp creates 4-digit code" do
     code = AuthenticationService.generate_otp(@email)
 

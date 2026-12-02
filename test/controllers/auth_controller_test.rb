@@ -95,6 +95,18 @@ class AuthControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "show_verify_otp asks for a 4-digit code matching OTP_LENGTH" do
+    LoopsService.stub(:send_transactional_email, ->(*args) { { "success" => true } }) do
+      post auth_otp_request_path, params: { email: @email }
+    end
+
+    get auth_otp_verify_path
+    assert_response :success
+    assert_equal 4, AuthenticationService::OTP_LENGTH
+    assert_select "input[name='code'][maxlength='4'][pattern='[0-9]{4}']"
+    assert_match(/Enter the 4-digit code/, response.body)
+  end
+
   test "show_verify_otp requires session email" do
     get auth_otp_verify_path
     assert_redirected_to auth_otp_request_path

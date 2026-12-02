@@ -3,6 +3,9 @@ require "securerandom"
 require_relative "../lib/email_normalizer"
 
 module AuthenticationService
+  # 4 digits is a deliberate choice (Zach): brute force is bounded by
+  # MAX_OTP_ATTEMPTS per code, MAX_OTP_REQUESTS_PER_HOUR and OTP_EXPIRY_MINUTES.
+  # Don't lengthen it without his sign-off.
   OTP_LENGTH = 4
   OTP_EXPIRY_MINUTES = 10
   SESSION_EXPIRY_HOURS = 1
