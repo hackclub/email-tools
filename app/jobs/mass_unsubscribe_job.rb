@@ -5,6 +5,10 @@ class MassUnsubscribeJob
   include Sidekiq::Worker
   sidekiq_options queue: :default, retry: 3
 
+  PURPOSE = "alt_unsubscribe_merge".freeze
+  PROFILE_FIELDS_BATCH_SIZE = 50
+  MAILING_LISTS_BATCH_SIZE = 10
+
   def perform(main_email, alt_emails)
     # Track results for email notification
     results = {
@@ -54,206 +58,116 @@ class MassUnsubscribeJob
                                   "addressLine1", "addressLine2", "addressCity", "addressState",
                                   "addressZipCode", "addressCountry" ]
 
-      # 3. Update main contact profile fields first (without mailingLists)
-      # Update in batches if there are too many fields to avoid API limits
-      if merged_fields.length > 50
-        Rails.logger.info("MassUnsubscribeJob: Updating #{merged_fields.length} profile fields in batches")
-        # Update in batches of 50 fields
-        batch_responses = []
-        merged_fields.each_slice(50).with_index do |batch, index|
-          batch_hash = batch.to_h
-          batch_response = LoopsWriteLock.with_lock(main_email) do
-            LoopsService.update_contact(email: main_email, **batch_hash)
+      main_email_normalized = EmailNormalizer.normalize(main_email)
+      now = Time.current.iso8601
+
+      # 3. Queue main contact profile fields through the Loops outbox (without mailingLists).
+      # Split into batches of 50 fields so each dispatched Loops request stays within API limits.
+      if merged_fields.any?
+        Rails.logger.info("MassUnsubscribeJob: Queueing #{merged_fields.length} profile fields for #{main_email_normalized}")
+        merged_fields.each_slice(PROFILE_FIELDS_BATCH_SIZE) do |batch|
+          batch_payload = batch.to_h.transform_values do |new_value|
+            {
+              value: new_value,
+              strategy: :upsert,
+              modified_at: now
+            }
           end
 
-          unless batch_response && batch_response["success"] == true
-            error_msg = "Failed to update main contact #{main_email} profile fields in batch #{index + 1}"
-            Rails.logger.error("MassUnsubscribeJob: #{error_msg}")
-            results[:errors] << error_msg
-            # Continue with remaining batches, but track the failure
-            next
-          end
-
-          batch_responses << batch_response
-        end
-
-        # Check if any batch succeeded
-        if batch_responses.empty?
-          error_msg = "All profile field batch updates failed for main contact #{main_email}"
-          Rails.logger.error("MassUnsubscribeJob: #{error_msg}")
-          results[:errors] << error_msg
-          send_results_email(main_email, results)
-          raise "Failed to update main contact"
-        end
-
-        # Use the last successful response (or generate an ID if needed)
-        update_response = batch_responses.last
-        # Ensure we have an ID for audit logs
-        update_response["id"] ||= SecureRandom.uuid
-      else
-        # Only update if there are profile fields to update
-        if merged_fields.any?
-          update_response = LoopsWriteLock.with_lock(main_email) do
-            LoopsService.update_contact(email: main_email, **merged_fields)
-          end
-        else
-          # No profile fields to update, create a dummy response for audit logs
-          update_response = { "success" => true, "id" => SecureRandom.uuid }
+          LoopsOutboxEnvelope.create!(
+            email_normalized: main_email_normalized,
+            payload: batch_payload,
+            provenance: {
+              sync_source_type: LoopsOutboxEnvelope::SELF_SERVICE_SOURCE_TYPE,
+              purpose: PURPOSE,
+              source_emails: alt_emails,
+              initiated_by: "user"
+            },
+            status: :queued
+          )
         end
       end
 
-      unless update_response && update_response["success"] == true
-        error_msg = "Failed to update main contact #{main_email} profile fields"
-        Rails.logger.error("MassUnsubscribeJob: #{error_msg}")
-        results[:errors] << error_msg
-        send_results_email(main_email, results)
-        raise "Failed to update main contact"
-      end
-
-      # 4. Update mailingLists separately in batches of 10
+      # 4. Queue mailingLists separately in batches of 10
       if mailing_lists.any?
-        # Filter to only subscribed lists (value is true)
         subscribed_lists = mailing_lists.select { |_id, subscribed| subscribed == true }
 
         if subscribed_lists.any?
-          Rails.logger.info("MassUnsubscribeJob: Updating #{subscribed_lists.length} mailing lists in batches of 10")
+          Rails.logger.info("MassUnsubscribeJob: Queueing #{subscribed_lists.length} mailing lists in batches of #{MAILING_LISTS_BATCH_SIZE}")
 
-          # Convert hash to array of [key, value] pairs, batch into groups of 10, then convert back to hash
-          subscribed_lists.to_a.each_slice(10).with_index do |batch, index|
-            # Convert array of [key, value] pairs back to hash
-            batch_hash = { "mailingLists" => batch.to_h }
-            batch_response = LoopsWriteLock.with_lock(main_email) do
-              LoopsService.update_contact(email: main_email, **batch_hash)
-            end
-
-            unless batch_response && batch_response["success"] == true
-              error_msg = "Failed to update main contact #{main_email} mailing lists in batch #{index + 1}"
-              Rails.logger.error("MassUnsubscribeJob: #{error_msg}")
-              results[:errors] << error_msg
-              # Continue with remaining batches, but track the failure
-              next
-            end
-
-            Rails.logger.info("MassUnsubscribeJob: Successfully updated mailing lists batch #{index + 1} (#{batch.length} lists)")
+          subscribed_lists.to_a.each_slice(MAILING_LISTS_BATCH_SIZE) do |batch|
+            LoopsOutboxEnvelope.create!(
+              email_normalized: main_email_normalized,
+              payload: {
+                "mailingLists" => {
+                  value: batch.to_h,
+                  strategy: :override,
+                  modified_at: now
+                }
+              },
+              provenance: {
+                sync_source_type: LoopsOutboxEnvelope::SELF_SERVICE_SOURCE_TYPE,
+                purpose: PURPOSE,
+                source_emails: alt_emails,
+                initiated_by: "user"
+              },
+              status: :queued
+            )
           end
         end
       end
 
-      main_email_normalized = EmailNormalizer.normalize(main_email)
-      request_id = update_response["id"] || SecureRandom.uuid
-
-      # Create individual audit log entries for each field that was merged
-      # This matches the pattern used by profile updates - one entry per field
-      # Only create audit logs for fields that actually changed
+      # Record changed profile fields for the summary email.
+      # LoopsDispatchWorker writes the LoopsContactChangeAudit rows and updates
+      # LoopsFieldBaseline once Loops confirms each envelope.
       merged_fields.each do |field_name, new_value|
-        former_value = current_profile[field_name] if current_profile.is_a?(Hash)
+        next unless profile_fields_to_track.include?(field_name)
 
-        # Get baseline for former value if not in current profile
-        baseline = LoopsFieldBaseline.find_or_create_baseline(
+        former_value = current_profile[field_name] if current_profile.is_a?(Hash)
+        baseline = LoopsFieldBaseline.find_by(
           email_normalized: main_email_normalized,
           field_name: field_name
         )
-        former_loops_value = baseline.last_sent_value || former_value
+        former_loops_value = baseline&.last_sent_value || former_value
 
-        # Normalize values for comparison (handle nil, empty strings, arrays, hashes)
-        former_normalized = case former_loops_value
-        when nil
-            nil
-        when String
-            former_loops_value.strip
-        when Array, Hash
-            former_loops_value.to_json
-        else
-            former_loops_value
-        end
+        next if normalize_for_comparison(former_loops_value) == normalize_for_comparison(new_value)
 
-        new_normalized = case new_value
-        when nil
-            nil
-        when String
-            new_value.strip
-        when Array, Hash
-            new_value.to_json
-        else
-            new_value
-        end
-
-        # Skip creating audit log if values are the same
-        next if former_normalized == new_normalized
-
-        # Track profile field changes
-        if profile_fields_to_track.include?(field_name)
-          results[:profile_changes] << {
-            field: field_name,
-            former_value: former_loops_value,
-            new_value: new_value
-          }
-        end
-
-        # Create audit log entry for this field (only if it changed)
-        LoopsContactChangeAudit.create!(
-          occurred_at: Time.current,
-          email_normalized: main_email_normalized,
-          field_name: field_name,
-          former_loops_value: former_loops_value,
-          new_loops_value: new_value,
-          strategy: "upsert",
-          sync_source_id: nil,
-          is_self_service: true,
-          provenance: {
-            purpose: "alt_unsubscribe_merge",
-            source_emails: alt_emails,
-            initiated_by: "user"
-          },
-          request_id: request_id
-        )
-
-        # Update baseline
-        baseline.update_sent_value(value: new_value, expires_in_days: 90)
+        results[:profile_changes] << {
+          field: field_name,
+          former_value: former_loops_value,
+          new_value: new_value
+        }
       end
 
-      # 4. Unsubscribe alt emails and create audit logs
+      # 5. Queue alt email unsubscribes through the Loops outbox
       alt_emails.each do |alt|
-        # Check if already unsubscribed before attempting
+        # Check if already unsubscribed before queueing
         alt_contact = contacts_data.find { |c| c["email"] == alt }
         if alt_contact && alt_contact["subscribed"] == false
           results[:already_unsubscribed] << alt
           next
         end
 
-        unsubscribe_response = LoopsWriteLock.with_lock(alt) do
-          LoopsService.update_contact(email: alt, subscribed: false)
-        end
-
-        unless unsubscribe_response && unsubscribe_response["success"] == true
-          error_msg = "Failed to unsubscribe #{alt}"
-          Rails.logger.error("MassUnsubscribeJob: #{error_msg}")
-          results[:errors] << error_msg
-          # Continue with other alts even if one fails
-          next
-        end
-
-        results[:unsubscribed] << alt
-
         alt_email_normalized = EmailNormalizer.normalize(alt)
-        alt_request_id = unsubscribe_response["id"] || SecureRandom.uuid
-
-        LoopsContactChangeAudit.create!(
-          occurred_at: Time.current,
+        LoopsOutboxEnvelope.create!(
           email_normalized: alt_email_normalized,
-          field_name: "subscribed",
-          former_loops_value: true,
-          new_loops_value: false,
-          strategy: "upsert",
-          sync_source_id: nil,
-          is_self_service: true,
+          payload: {
+            "subscribed" => {
+              value: false,
+              strategy: :override,
+              modified_at: now
+            }
+          },
           provenance: {
-            purpose: "alt_unsubscribe_merge",
+            sync_source_type: LoopsOutboxEnvelope::SELF_SERVICE_SOURCE_TYPE,
+            purpose: PURPOSE,
             merged_into: main_email,
             initiated_by: "user"
           },
-          request_id: alt_request_id
+          status: :queued
         )
+
+        results[:unsubscribed] << alt
       end
 
       # Send results email
@@ -269,6 +183,19 @@ class MassUnsubscribeJob
   end
 
   private
+
+  def normalize_for_comparison(value)
+    case value
+    when nil
+      nil
+    when String
+      value.strip
+    when Array, Hash
+      value.to_json
+    else
+      value
+    end
+  end
 
   def send_results_email(main_email, results)
     transactional_id = ENV.fetch("LOOPS_ALT_UNSUBSCRIBE_RESULTS_TRANSACTIONAL_ID")

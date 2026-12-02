@@ -1,9 +1,8 @@
 require "digest"
 require_relative "../lib/email_normalizer"
 
-# Per-email PostgreSQL advisory lock shared by all writers to Loops
-# (LoopsDispatchWorker and MassUnsubscribeJob) so concurrent jobs cannot
-# interleave LoopsService.update_contact calls for the same contact.
+# Per-email PostgreSQL advisory lock used by LoopsDispatchWorker so concurrent
+# dispatch workers cannot interleave Loops contact writes for the same contact.
 class LoopsWriteLock
   class LockTimeoutError < StandardError; end
 
