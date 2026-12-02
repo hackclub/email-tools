@@ -10,7 +10,7 @@ class RefreshContactFromLoopsWorker
   # This worker:
   # - Fetches the contact from Loops API by email
   # - Updates/creates LoopsFieldBaseline records with current values
-  # - Updates/creates LoopsListSubscription records with current mailing list memberships
+  # - Creates LoopsListSubscription records for every list Loops reports (joined or left)
   # - If contact doesn't exist in Loops, logs a warning and returns
   #
   # @param email [String] The email address to refresh (will be normalized)

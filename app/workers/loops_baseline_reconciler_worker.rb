@@ -329,7 +329,7 @@ class LoopsBaselineReconcilerWorker
         drifted_count += upsert_baseline!(baseline, email_normalized, field_name, nil, now)
       end
 
-      # 4. Seed any missing mailing list subscriptions from live Loops
+      # 4. Record every mailing list live Loops reports (joined or left)
       LoopsFieldBaseline.seed_list_subscriptions_from_loops_response!(email_normalized, contact_hash)
 
       # 5. Stamp last_reconciled_at on all baselines for this contact
