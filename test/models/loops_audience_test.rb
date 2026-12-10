@@ -1,6 +1,10 @@
 require "test_helper"
 
 class LoopsAudienceTest < ActiveSupport::TestCase
+  test "table_name points to base_loops.audience" do
+    assert_equal "base_loops.audience", LoopsAudience.table_name
+  end
+
   test "readonly? returns true" do
     # Create a new instance (we can't actually save it, but we can instantiate)
     audience = LoopsAudience.new

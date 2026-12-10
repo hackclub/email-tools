@@ -105,10 +105,11 @@ jobs:
           PGPASSWORD: postgres
         run: |
           psql "$TEST_DATABASE_URL" <<'SQL'
-          CREATE SCHEMA IF NOT EXISTS loops;
-          CREATE TABLE IF NOT EXISTS loops.audience (
+          CREATE SCHEMA IF NOT EXISTS base_loops;
+          CREATE TABLE IF NOT EXISTS base_loops.audience (
             id bigserial PRIMARY KEY,
-            email text
+            email text,
+            subscribed boolean
           );
           SQL
 

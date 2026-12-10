@@ -65,7 +65,7 @@ LLM_MERGE_REASONING_EFFORT=
 DEFAULT_LOOPS_LIST_ID=
 # optional - URL of a readonly user to the prod database for easier debugging
 PROD_READONLY_DATABASE_URL=
-# URL for the read-only warehouse database containing the loops.audience table
+# URL for the read-only warehouse database containing the base_loops.audience table
 WAREHOUSE_LOOPS_AUDIENCE_READONLY_URL=
 # required - Transactional email ID for sending alt unsubscribe results
 LOOPS_ALT_UNSUBSCRIBE_RESULTS_TRANSACTIONAL_ID=
