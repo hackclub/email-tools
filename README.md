@@ -86,6 +86,8 @@ ALERT_EMAIL_CC=
 ALERT_REMIND_AFTER_HOURS=
 # optional - set to 0 to turn off the web-process watchdog
 ALERT_WATCHDOG=
+# optional - status page link in alert emails (default: https://email-tools.hackclub.com/internal-dashboard)
+ALERT_DASHBOARD_URL=
 
 # must be set on 1 of the sidekiq workers. this will cause that worker to queue cron jobs
 SIDEKIQ_SCHEDULER=1
