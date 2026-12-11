@@ -78,9 +78,9 @@ LOOPS_RATE_LIMIT_PER_SECOND=
 # alerting (see "Alerts" below) - set on the web app and every Sidekiq worker.
 # who gets alert emails, comma-separated
 ALERT_EMAIL_TO=
-# Loops transactional email that takes `subject`, `body` and `cc` data variables
+# Email Tools' own Loops transactional email for alerts (see "Alerts" below)
 LOOPS_ALERT_TRANSACTIONAL_ID=
-# optional - fills the template's `cc` variable (default: blank)
+# optional - sent as a `cc` data variable when set (the template then needs a `cc` variable)
 ALERT_EMAIL_CC=
 # optional - hours between reminders while an alert keeps firing (default: 12)
 ALERT_REMIND_AFTER_HOURS=
@@ -109,6 +109,8 @@ SIDEKIQ_SCHEDULER=1
 | `watchdog` | sent from the web process when the alert check itself has not run for 10 min, or Redis is unreachable |
 
 To avoid floods, each alert emails when it starts, when it gets worse, every `ALERT_REMIND_AFTER_HOURS` while it keeps firing, and once when it has stayed clear for 10 minutes. Alerts due at the same time share one email, and at most 6 emails go out per hour. Emails hold only aggregate counts, never email addresses, job arguments or error messages.
+
+Alerts go out through Email Tools' own Loops transactional email, like the OTP and alt-unsubscribe results emails, from `team@hackclub.com`. Don't reuse another team's template (such as the shared "generic empty mailer", which sends as a person). To set one up, create a transactional email in the Hack Club Loops team named `Email Tools alert`, sent from `team@hackclub.com`, with subject `{subject}` and body `{body}` (plain text with line breaks kept), publish it, and put its ID in `LOOPS_ALERT_TRANSACTIONAL_ID` on the web app and every Sidekiq worker.
 
 The status page shows whether alert email is configured, the last check, the last alert sent and what is firing now.
 

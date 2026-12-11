@@ -24,7 +24,7 @@ class AlertNotifierTest < ActiveSupport::TestCase
     refute AlertNotifier.configured?
   end
 
-  test "sends subject, body and cc to every recipient through Loops" do
+  test "sends subject and body to every recipient through Loops" do
     calls = []
     stub = ->(email:, transactional_id:, data_variables:) {
       calls << { email: email, transactional_id: transactional_id, data: data_variables }
@@ -35,7 +35,19 @@ class AlertNotifierTest < ActiveSupport::TestCase
     end
     assert_equal %w[ops-one@example.com ops-two@example.com], calls.map { |c| c[:email] }
     assert_equal [ "test_alert_transactional_id" ], calls.map { |c| c[:transactional_id] }.uniq
-    assert_equal({ subject: "s", body: "b", cc: "" }, calls.first[:data])
+    assert_equal({ subject: "s", body: "b" }, calls.first[:data])
+  end
+
+  test "adds cc only when ALERT_EMAIL_CC is set" do
+    sent = []
+    LoopsService.stub(:send_transactional_email, ->(data_variables:, **) { sent << data_variables; { "success" => true } }) do
+      ENV["ALERT_EMAIL_CC"] = "  "
+      AlertNotifier.deliver(subject: "s", body: "b")
+      ENV["ALERT_EMAIL_CC"] = "cc@example.com"
+      AlertNotifier.deliver(subject: "s", body: "b")
+    end
+    refute sent.first.key?(:cc)
+    assert_equal "cc@example.com", sent.last[:cc]
   end
 
   test "succeeds when at least one recipient is accepted" do

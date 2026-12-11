@@ -1,12 +1,15 @@
-# Sends operational alert emails through a Loops transactional email, the same
-# way Email Tools already sends OTP codes and alt-unsubscribe results.
+# Sends operational alert emails through Email Tools' own Loops transactional
+# email, the same way Email Tools already sends OTP codes and alt-unsubscribe
+# results (all from team@hackclub.com). Don't point it at another team's
+# template, such as the shared "generic empty mailer" that sends as a person.
 #
 # Configuration (all three must be set for alerts to go out):
 # - ALERT_EMAIL_TO: who gets alerts, comma-separated emails.
-# - LOOPS_ALERT_TRANSACTIONAL_ID: a Loops transactional email whose subject and
-#   body come from the `subject` and `body` data variables (it may also use a
-#   `cc` variable; ALERT_EMAIL_CC fills it, blank by default).
+# - LOOPS_ALERT_TRANSACTIONAL_ID: the Email Tools alert transactional email,
+#   whose subject and body come from the `subject` and `body` data variables.
 # - LOOPS_API_KEY: already required by the app.
+# Optional: ALERT_EMAIL_CC is sent as a `cc` data variable only when set, so
+# the template needs a `cc` variable only if you use it.
 class AlertNotifier
   TO_ENV = "ALERT_EMAIL_TO"
   CC_ENV = "ALERT_EMAIL_CC"
@@ -37,9 +40,10 @@ class AlertNotifier
 
     data = {
       subject: subject.to_s[0, 200],
-      body: body.to_s[0, MAX_BODY_CHARS],
-      cc: ENV.fetch(CC_ENV, "")
+      body: body.to_s[0, MAX_BODY_CHARS]
     }
+    cc = ENV[CC_ENV].to_s.strip
+    data[:cc] = cc if cc.present?
 
     recipients.map { |to| deliver_one(to, data) }.any?
   end
