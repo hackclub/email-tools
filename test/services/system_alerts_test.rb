@@ -1,5 +1,6 @@
 require "test_helper"
 require "securerandom"
+require "minitest/mock"
 
 class SystemAlertsTest < ActiveSupport::TestCase
   # Records deliveries instead of sending email.
@@ -366,6 +367,26 @@ class SystemAlertsTest < ActiveSupport::TestCase
     assert_equal 1002.0, with_dead_reply([ "{}", "1002" ]) { SystemAlerts::DeadSetReader.new.latest_score }
     assert_equal 1002.0, with_dead_reply([ [ "{}", 1002.0 ] ]) { SystemAlerts::DeadSetReader.new.latest_score }
     assert_nil with_dead_reply([]) { SystemAlerts::DeadSetReader.new.latest_score }
+  end
+
+  # docker-compose.production-coolify.yml passes unset optional settings as "".
+  test "blank optional settings from compose fall back to defaults" do
+    saved = ENV.to_h.slice("ALERT_DASHBOARD_URL", "ALERT_REMIND_AFTER_HOURS", "ALERT_WATCHDOG")
+    ENV["ALERT_DASHBOARD_URL"] = ""
+    ENV["ALERT_REMIND_AFTER_HOURS"] = ""
+    ENV["ALERT_WATCHDOG"] = ""
+    assert_equal "https://email-tools.hackclub.com/internal-dashboard", SystemAlerts.dashboard_url
+    assert_equal SystemAlerts::DEFAULT_REMIND_AFTER_HOURS.hours, SystemAlerts.remind_after
+    AlertNotifier.stub(:configured?, true) { assert AlertWatchdog.enabled? }
+
+    ENV["ALERT_DASHBOARD_URL"] = "https://status.example.org/x"
+    ENV["ALERT_REMIND_AFTER_HOURS"] = "3"
+    ENV["ALERT_WATCHDOG"] = "0"
+    assert_equal "https://status.example.org/x", SystemAlerts.dashboard_url
+    assert_equal 3.hours, SystemAlerts.remind_after
+    AlertNotifier.stub(:configured?, true) { refute AlertWatchdog.enabled? }
+  ensure
+    %w[ALERT_DASHBOARD_URL ALERT_REMIND_AFTER_HOURS ALERT_WATCHDOG].each { |k| saved.key?(k) ? ENV[k] = saved[k] : ENV.delete(k) }
   end
 
   test "duration formats seconds, minutes and hours" do

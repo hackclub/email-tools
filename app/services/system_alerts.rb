@@ -68,7 +68,8 @@ class SystemAlerts
   end
 
   def self.dashboard_url
-    ENV.fetch("ALERT_DASHBOARD_URL", "https://email-tools.hackclub.com/internal-dashboard")
+    # Compose passes unset variables through as "", so treat blank as unset.
+    ENV["ALERT_DASHBOARD_URL"].presence || "https://email-tools.hackclub.com/internal-dashboard"
   end
 
   # Privacy-safe alerting summary for the public status page.
