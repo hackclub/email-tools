@@ -5,11 +5,12 @@
 #
 # Configuration (all three must be set for alerts to go out):
 # - ALERT_EMAIL_TO: who gets alerts, comma-separated emails.
-# - LOOPS_ALERT_TRANSACTIONAL_ID: the Email Tools alert transactional email,
+# - LOOPS_ALERT_TRANSACTIONAL_ID: the "Email Tools alert" transactional email
+#   (`bin/rails alerts:create_loops_template` makes it; see LoopsAlertTemplate),
 #   whose subject and body come from the `subject` and `body` data variables.
 # - LOOPS_API_KEY: already required by the app.
-# Optional: ALERT_EMAIL_CC is sent as a `cc` data variable only when set, so
-# the template needs a `cc` variable only if you use it.
+# Optional: ALERT_EMAIL_CC is sent as the `cc` data variable only when set
+# (the template's `cc` is optional, with a blank fallback).
 class AlertNotifier
   TO_ENV = "ALERT_EMAIL_TO"
   CC_ENV = "ALERT_EMAIL_CC"

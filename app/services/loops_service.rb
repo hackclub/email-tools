@@ -156,7 +156,56 @@ class LoopsService
       make_request(:post, "#{API_URL}/transactional", body: body)
     end
 
+    # Transactional email templates (Loops content API). Used by
+    # LoopsAlertTemplate to set up the Email Tools alert template.
+
+    # One page of transactional emails, newest first. Pass the previous page's
+    # pagination.nextCursor to get the next one.
+    def list_transactional_emails(cursor: nil, per_page: 50)
+      query = { perPage: per_page }
+      query[:cursor] = cursor if cursor.present?
+      make_request(:get, "#{API_URL}/transactional-emails?#{URI.encode_www_form(query)}")
+    end
+
+    def get_transactional_email(transactional_id)
+      make_request(:get, "#{API_URL}/transactional-emails/#{path_id(transactional_id)}")
+    end
+
+    def create_transactional_email(name:, transactional_group_id: nil)
+      body = { name: name }
+      body[:transactionalGroupId] = transactional_group_id if transactional_group_id.present?
+      make_request(:post, "#{API_URL}/transactional-emails", body: body)
+    end
+
+    # Returns the transactional email with a draft email message, creating an
+    # empty draft if it has none.
+    def ensure_transactional_draft(transactional_id)
+      make_request(:post, "#{API_URL}/transactional-emails/#{path_id(transactional_id)}/draft", body: {})
+    end
+
+    def publish_transactional_email(transactional_id)
+      make_request(:post, "#{API_URL}/transactional-emails/#{path_id(transactional_id)}/publish", body: {})
+    end
+
+    def get_email_message(email_message_id)
+      make_request(:get, "#{API_URL}/email-messages/#{path_id(email_message_id)}")
+    end
+
+    # attributes: subject, fromName, fromEmail, lmx, ... plus expectedRevisionId
+    # (the message's current contentRevisionId).
+    def update_email_message(email_message_id, attributes)
+      make_request(:post, "#{API_URL}/email-messages/#{path_id(email_message_id)}", body: attributes)
+    end
+
     private
+
+    def path_id(id)
+      value = id.to_s
+      raise ArgumentError, "Loops ID must not be blank" if value.empty?
+      raise ArgumentError, "Loops ID has unexpected characters" unless value.match?(/\A[A-Za-z0-9_-]+\z/)
+
+      value
+    end
 
     # Public for testing purposes
     def http_client
