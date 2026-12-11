@@ -3,8 +3,8 @@
 #
 # Alerts must come from Email Tools, like its other transactional emails (OTP
 # login codes and alt-unsubscribe results), not from another team's template.
-# So the template copies its group, sender, reply-to, language, format and
-# theme from Email Tools' OTP template (LOOPS_OTP_TRANSACTIONAL_ID), and adds:
+# So the template copies its group, sender, reply-to, format and theme from
+# Email Tools' OTP template (LOOPS_OTP_TRANSACTIONAL_ID), and adds:
 #   subject: {data.subject}
 #   body:    {data.body}
 #   cc:      {data.cc}, optional (fallback ""), for ALERT_EMAIL_CC
@@ -19,7 +19,9 @@ class LoopsAlertTemplate
   CC_EMAIL = "{data.cc}".freeze
   REQUIRED_VARIABLES = %w[subject body].freeze
   # Sender fields copied from the source (OTP) template's published message.
-  COPIED_FIELDS = %w[fromName fromEmail replyToEmail languageCode emailFormat].freeze
+  # Not languageCode: Loops answers 400 "Translations are not enabled for this
+  # team" when an update sets it, even to the source's own value.
+  COPIED_FIELDS = %w[fromName fromEmail replyToEmail emailFormat].freeze
   MAX_PAGES = 100
 
   class Error < StandardError; end

@@ -122,7 +122,7 @@ class LoopsAlertTemplateTest < ActiveSupport::TestCase
     assert_equal "Hack Club", attrs["fromName"]
     assert_equal "team", attrs["fromEmail"]
     assert_equal "noreply@hackclub.com", attrs["replyToEmail"]
-    assert_equal "en", attrs["languageCode"]
+    assert_not attrs.key?("languageCode"), "Loops rejects languageCode without translations enabled"
     assert_equal "styled", attrs["emailFormat"]
     assert_equal "{data.cc}", attrs["ccEmail"]
     assert_equal({ "cc" => "" }, attrs["dataVariablesFallbacks"])

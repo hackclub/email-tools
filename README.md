@@ -119,7 +119,7 @@ DRY_RUN=1 bin/rails alerts:create_loops_template   # read-only: shows what it wo
 bin/rails alerts:create_loops_template             # creates, configures and publishes it
 ```
 
-The task copies the group, sender, reply-to, language, format and theme from the OTP template (`LOOPS_OTP_TRANSACTIONAL_ID`). It sets the subject to `{data.subject}`, the body to `{data.body}` and CC to an optional `{data.cc}`, then prints `LOOPS_ALERT_TRANSACTIONAL_ID=...`. It is safe to run again: it returns a published `Email Tools alert` unchanged, finishes an unpublished one, and stops if it finds more than one. Put the printed ID in `LOOPS_ALERT_TRANSACTIONAL_ID` on the web app and every Sidekiq worker, then check with `bin/rails alerts:test_fire ALERTS=verdict`.
+The task copies the group, sender, reply-to, format and theme from the OTP template (`LOOPS_OTP_TRANSACTIONAL_ID`). It sets the subject to `{data.subject}`, the body to `{data.body}` and CC to an optional `{data.cc}`, then prints `LOOPS_ALERT_TRANSACTIONAL_ID=...`. It is safe to run again: it returns a published `Email Tools alert` unchanged, finishes an unpublished one, and stops if it finds more than one. Put the printed ID in `LOOPS_ALERT_TRANSACTIONAL_ID` on the web app and every Sidekiq worker, then check with `bin/rails alerts:test_fire ALERTS=verdict`.
 
 The status page shows whether alert email is configured, the last check, the last alert sent and what is firing now.
 
