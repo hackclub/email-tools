@@ -13,7 +13,7 @@ module StatusHelper
     when "estimating"
       text = "#{eta_duration_text(eta['eta_seconds'])} " \
              "(at #{eta_rate_text(eta['rate_per_minute'])}, the pace of the last #{window})"
-      text += ". New changes are arriving faster than that, so it will take longer" if eta["backlog_growing"]
+      text += ". New changes are arriving faster than that, so it will take longer." if eta["backlog_growing"]
       text
     else
       "&ndash;".html_safe
@@ -37,6 +37,7 @@ module StatusHelper
     hours = (minutes / 60.0).ceil
     days, hrs = hours.divmod(24)
     day_word = days == 1 ? "day" : "days"
+    days = number_with_delimiter(days)
     hrs.zero? ? "~#{days} #{day_word}" : "~#{days} #{day_word} #{hrs} h"
   end
 

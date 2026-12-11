@@ -37,6 +37,7 @@ class StatusHelperTest < ActionView::TestCase
     assert_equal "~1 day", eta_duration_text(24 * 3600)
     assert_equal "~1 day 1 h", eta_duration_text(24 * 3600 + 60)
     assert_equal "~3 days 4 h", eta_duration_text(3 * 86_400 + 4 * 3600)
+    assert_equal "~1,234 days", eta_duration_text(1_234 * 86_400)
   end
 
   test "caught up when nothing is waiting" do
@@ -61,7 +62,7 @@ class StatusHelperTest < ActionView::TestCase
   test "estimate warns when the backlog is growing" do
     text = delivery_eta_text(eta("backlog_growing" => true))
     assert_includes text, "~25 min"
-    assert_includes text, "New changes are arriving faster than that, so it will take longer"
+    assert_includes text, "New changes are arriving faster than that, so it will take longer."
   end
 
   test "missing or unknown eta renders a dash" do
