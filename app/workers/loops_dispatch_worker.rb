@@ -21,7 +21,24 @@ class LoopsDispatchWorker
     [ MAX_CONCURRENT, LoopsService.rate_limit_rps ].min
   end
 
+  # Epoch seconds of the latest run, read by SystemAlerts to tell when the
+  # dispatcher has stopped running at all.
+  HEARTBEAT_KEY = "heartbeat:loops_dispatch"
+
+  def self.record_heartbeat!(redis: REDIS_FOR_RATE_LIMITING, now: Time.current)
+    redis.set(HEARTBEAT_KEY, now.to_f.to_s)
+  rescue => e
+    Rails.logger.warn("LoopsDispatchWorker: could not record heartbeat: #{e.class}")
+  end
+
+  def self.last_heartbeat_at(redis: REDIS_FOR_RATE_LIMITING)
+    value = redis.get(HEARTBEAT_KEY)
+    value.present? ? value.to_f : nil
+  end
+
   def perform
+    self.class.record_heartbeat!
+
     # Acquire semaphore slot - skip if at limit
     unless acquire_semaphore
       Rails.logger.debug("LoopsDispatchWorker: Skipping - at concurrency limit (#{self.class.semaphore_count}/#{self.class.max_concurrent})")

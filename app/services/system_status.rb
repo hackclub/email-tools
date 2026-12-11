@@ -124,6 +124,10 @@ class SystemStatus
       }
     }
 
+    heartbeat = LoopsDispatchWorker.last_heartbeat_at
+    snapshot["dispatch"]["heartbeat_age_seconds"] = heartbeat ? (now.to_f - heartbeat).round(1) : nil
+    snapshot["alerting"] = SystemAlerts.public_summary
+
     snapshot["verdict"] = verdict_for(snapshot)
     snapshot
   end

@@ -241,4 +241,28 @@ class SystemStatusTest < ActiveSupport::TestCase
   ensure
     REDIS_FOR_RATE_LIMITING.del(*keys) if keys
   end
+
+  test "compute exposes the dispatcher heartbeat age and the alerting summary" do
+    now = Time.current
+    summary = { "configured" => true, "last_check_at" => nil, "last_sent_at" => nil, "firing" => [] }
+    snapshot = LoopsDispatchWorker.stub :last_heartbeat_at, now.to_f - 12 do
+      SystemAlerts.stub :public_summary, summary do
+        SystemStatus.stub :dead_added_since, 0 do
+          SystemStatus.compute
+        end
+      end
+    end
+
+    assert_in_delta 12, snapshot.dig("dispatch", "heartbeat_age_seconds"), 2
+    assert_equal summary, snapshot["alerting"]
+  end
+
+  test "compute reports a missing heartbeat as nil" do
+    snapshot = LoopsDispatchWorker.stub :last_heartbeat_at, nil do
+      SystemStatus.stub :dead_added_since, 0 do
+        SystemStatus.compute
+      end
+    end
+    assert_nil snapshot.dig("dispatch", "heartbeat_age_seconds")
+  end
 end

@@ -75,9 +75,42 @@ LOOPS_OTP_TRANSACTIONAL_ID=
 # Set the same value on the web app and every Sidekiq worker. See "Loops rate limit" below.
 LOOPS_RATE_LIMIT_PER_SECOND=
 
+# alerting (see "Alerts" below) - set on the web app and every Sidekiq worker.
+# who gets alert emails, comma-separated
+ALERT_EMAIL_TO=
+# Loops transactional email that takes `subject`, `body` and `cc` data variables
+LOOPS_ALERT_TRANSACTIONAL_ID=
+# optional - fills the template's `cc` variable (default: blank)
+ALERT_EMAIL_CC=
+# optional - hours between reminders while an alert keeps firing (default: 12)
+ALERT_REMIND_AFTER_HOURS=
+# optional - set to 0 to turn off the web-process watchdog
+ALERT_WATCHDOG=
+
 # must be set on 1 of the sidekiq workers. this will cause that worker to queue cron jobs
 SIDEKIQ_SCHEDULER=1
 ```
+
+## Alerts
+
+`SystemAlertWorker` runs every minute (Sidekiq `scheduler` queue). It reads the same snapshot as the status page (`/internal-dashboard`) and emails `ALERT_EMAIL_TO` through a Loops transactional email when any of these fire:
+
+| Alert | Fires when |
+| --- | --- |
+| `verdict` | the status page verdict is not `ok` (`degraded` is a warning; `down` or `unknown` is critical) |
+| `queue_age` | the oldest queued Sidekiq job waits over 5 min, or the oldest Loops write over 15 min |
+| `write_failures` | Loops write failures pass the status page thresholds, or 25+ permanent failures in an hour |
+| `dispatcher_heartbeat` | `LoopsDispatchWorker` (every 10 s) has not run for 5 min |
+| `dead_jobs` | any Sidekiq job dies (each one is reported once; jobs already dead when alerting first ran are not) |
+| `stale_sources` | any sync source has not polled successfully for 10 min |
+| `retries` | 25+ jobs are waiting to retry after an error |
+| `watchdog` | sent from the web process when the alert check itself has not run for 10 min, or Redis is unreachable |
+
+To avoid floods, each alert emails when it starts, when it gets worse, every `ALERT_REMIND_AFTER_HOURS` while it keeps firing, and once when it has stayed clear for 10 minutes. Alerts due at the same time share one email, and at most 6 emails go out per hour. Emails hold only aggregate counts, never email addresses, job arguments or error messages.
+
+The status page shows whether alert email is configured, the last check, the last alert sent and what is firing now.
+
+Check delivery with `bin/rails alerts:test_fire` (one clearly marked TEST email per alert class; `ALERTS=verdict,dead_jobs` picks some). `bin/rails alerts:check` runs one real check and prints what is firing.
 
 ## Loops rate limit
 

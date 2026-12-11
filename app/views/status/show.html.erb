@@ -67,6 +67,17 @@
       <tr style="border-bottom: 1px solid #eee;"><td style="padding: 4px;">Jobs in retry</td><td style="padding: 4px;"><%= @status["retry_size"] %></td></tr>
       <tr style="border-bottom: 1px solid #eee;"><td style="padding: 4px;">Dead jobs</td><td style="padding: 4px;"><%= @status["dead_size"] %></td></tr>
       <tr style="border-bottom: 1px solid #eee;"><td style="padding: 4px;">Jobs died in the last hour</td><td style="padding: 4px;"><%= @status["dead_added_last_hour"] %></td></tr>
+      <tr style="border-bottom: 1px solid #eee;"><td style="padding: 4px;">Loops dispatcher last ran</td><td style="padding: 4px;"><% hb = @status.dig("dispatch", "heartbeat_age_seconds") %><%= hb.nil? ? "&ndash;".html_safe : "#{hb}s ago" %></td></tr>
+    </table>
+
+    <% alerting = @status["alerting"] || {} %>
+    <h2 style="font-size: 18px;">Alerting</h2>
+    <p class="text-muted" style="font-size: 13px;">Problems are checked every minute and emailed to the people on call.</p>
+    <table style="width: 100%; margin-bottom: 24px; border-collapse: collapse;">
+      <tr style="border-bottom: 1px solid #eee;"><td style="padding: 4px;">Alert email configured</td><td style="padding: 4px;"><%= alerting["configured"] ? "yes" : "no" %></td></tr>
+      <tr style="border-bottom: 1px solid #eee;"><td style="padding: 4px;">Last check</td><td style="padding: 4px;"><%= alerting["last_check_at"] || "&ndash;".html_safe %></td></tr>
+      <tr style="border-bottom: 1px solid #eee;"><td style="padding: 4px;">Last alert sent</td><td style="padding: 4px;"><%= alerting["last_sent_at"] || "&ndash;".html_safe %></td></tr>
+      <tr style="border-bottom: 1px solid #eee;"><td style="padding: 4px;">Firing now</td><td style="padding: 4px;"><%= Array(alerting["firing"]).join(", ").presence || "none" %></td></tr>
     </table>
   <% else %>
     <p class="text-center text-muted">Status is temporarily unavailable.</p>

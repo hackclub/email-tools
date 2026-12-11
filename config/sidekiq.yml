@@ -50,6 +50,10 @@ queues:
     every: ["1m"]
     class: "DiscoveryReconcilerWorker"
     queue: scheduler
+  system_alerts:
+    every: ["1m"]
+    class: "SystemAlertWorker"
+    queue: scheduler
 
 production:
   concurrency: 64
