@@ -64,7 +64,15 @@ class LoopsAlertTemplate
     message_id = require_value(draft, "draftEmailMessageId", "creating the template's draft")
     revision_id = require_value(draft, "draftEmailMessageContentRevisionId", "creating the template's draft")
 
-    @loops.update_email_message(message_id, attributes.merge("expectedRevisionId" => revision_id))
+    # Loops checks dataVariablesFallbacks keys against the variables already
+    # in the message (400 "Unknown keys in dataVariablesFallbacks: cc"), so
+    # set the content first and the fallbacks in a second update.
+    fallbacks = attributes["dataVariablesFallbacks"]
+    updated = @loops.update_email_message(message_id, attributes.except("dataVariablesFallbacks").merge("expectedRevisionId" => revision_id))
+    if fallbacks.present?
+      next_revision_id = require_value(updated, "contentRevisionId", "updating the template's draft")
+      @loops.update_email_message(message_id, "dataVariablesFallbacks" => fallbacks, "expectedRevisionId" => next_revision_id)
+    end
     published = @loops.publish_transactional_email(transactional_id)
     require_value(published, "publishedEmailMessageId", "publishing the template")
     check_variables!(published)

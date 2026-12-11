@@ -62,7 +62,8 @@ class LoopsAlertTemplateTest < ActiveSupport::TestCase
 
     def update_email_message(id, attributes)
       record(:update, id, attributes)
-      { "id" => id }
+      @revision = (@revision || 1) + 1
+      { "id" => id, "contentRevisionId" => "rev_#{@revision}" }
     end
 
     def publish_transactional_email(id)
@@ -109,7 +110,7 @@ class LoopsAlertTemplateTest < ActiveSupport::TestCase
 
     assert_equal :created, result.status
     assert_equal "cm_alert", result.id
-    assert_equal [ :list, :get_transactional, :get_message, :create, :update, :publish ], @loops.names
+    assert_equal [ :list, :get_transactional, :get_message, :create, :update, :update, :publish ], @loops.names
 
     _, name, group = @loops.calls.find { |c| c.first == :create }
     assert_equal "Email Tools alert", name
@@ -125,9 +126,12 @@ class LoopsAlertTemplateTest < ActiveSupport::TestCase
     assert_not attrs.key?("languageCode"), "Loops rejects languageCode without translations enabled"
     assert_equal "styled", attrs["emailFormat"]
     assert_equal "{data.cc}", attrs["ccEmail"]
-    assert_equal({ "cc" => "" }, attrs["dataVariablesFallbacks"])
+    assert_not attrs.key?("dataVariablesFallbacks"), "fallbacks go in a second update, after {data.cc} exists"
     assert_equal "<Style themeId=\"theme_1\" />\n<Paragraph>{data.body}</Paragraph>", attrs["lmx"]
     assert_equal [ :publish, "cm_alert" ], @loops.calls.last
+
+    fallback_update = @loops.calls.select { |c| c.first == :update }.last
+    assert_equal [ :update, "msg_draft", { "dataVariablesFallbacks" => { "cc" => "" }, "expectedRevisionId" => "rev_2" } ], fallback_update
   end
 
   test "leaves out the theme when the OTP template has none" do
