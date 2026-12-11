@@ -35,6 +35,11 @@ class SystemStatus
   FAILURE_RATIO_DEGRADED = 0.25
   FAILURE_RATIO_DOWN = 0.6
 
+  # The estimated time to finish the Loops backlog uses the pace of the last
+  # 10 minutes, not the last hour: the dispatcher's speed changes quickly
+  # (rate limits, retries, deploys) and an hourly average lags behind it.
+  ETA_WINDOW_SECONDS = 600
+
   def self.snapshot
     cached = REDIS_FOR_RATE_LIMITING.get(CACHE_KEY)
     if cached
@@ -71,11 +76,13 @@ class SystemStatus
     oldest_queued_at = queued_envelopes.minimum(:created_at)
     oldest_queued_age = oldest_queued_at ? (now - oldest_queued_at).round(1) : 0.0
 
+    eta_cutoff = now - ETA_WINDOW_SECONDS.seconds
     delivery_row = LoopsOutboxEnvelope.connection.select_one(<<~SQL)
       SELECT
         count(*) AS delivered_last_hour,
         percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM updated_at - created_at)) AS median_seconds,
-        percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM updated_at - created_at)) AS p95_seconds
+        percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM updated_at - created_at)) AS p95_seconds,
+        count(*) FILTER (WHERE updated_at > #{LoopsOutboxEnvelope.connection.quote(eta_cutoff)}) AS delivered_in_eta_window
       FROM loops_outbox_envelopes
       WHERE status IN ('sent', 'partially_sent', 'ignored_noop')
         AND updated_at > now() - interval '1 hour'
@@ -91,6 +98,15 @@ class SystemStatus
       .where("updated_at > ?", now - 1.hour)
       .count
     retrying_envelopes = queued_envelopes.where("attempt_count > 0").count
+    waiting_envelopes = queued_envelopes.count
+
+    eta = delivery_eta(
+      waiting: waiting_envelopes,
+      finished_in_window: delivery_row["delivered_in_eta_window"].to_i +
+        failed_last_hour_scope.where("updated_at > ?", eta_cutoff).count,
+      created_in_window: LoopsOutboxEnvelope.where("created_at > ?", eta_cutoff).count,
+      now: now
+    )
 
     snapshot = {
       "generated_at" => now.utc.iso8601,
@@ -107,7 +123,7 @@ class SystemStatus
       },
       "dispatch" => {
         "envelopes_created_last_hour" => created_last_hour,
-        "envelopes_waiting" => queued_envelopes.count,
+        "envelopes_waiting" => waiting_envelopes,
         "oldest_waiting_seconds" => oldest_queued_age,
         "delivered_last_hour" => delivery_row["delivered_last_hour"].to_i,
         "failed_last_hour" => failed_last_hour,
@@ -116,7 +132,8 @@ class SystemStatus
         "retrying" => retrying_envelopes,
         "failure_ratio_last_hour" => failure_ratio(delivery_row["delivered_last_hour"].to_i, failed_last_hour),
         "median_delivery_seconds" => delivery_row["median_seconds"]&.to_f&.round(1),
-        "p95_delivery_seconds" => delivery_row["p95_seconds"]&.to_f&.round(1)
+        "p95_delivery_seconds" => delivery_row["p95_seconds"]&.to_f&.round(1),
+        "eta" => eta
       },
       "loops_rate_limited" => {
         "last_hour" => LoopsRateLimitMetrics.last_hour(now: now),
@@ -136,6 +153,51 @@ class SystemStatus
   # entries are scored by the epoch seconds at which they died.
   def self.dead_added_since(since)
     Sidekiq.redis { |conn| conn.call("ZCOUNT", "dead", since.to_f.to_s, "+inf") }.to_i
+  end
+
+  # Estimated time until everything waiting for Loops has been worked off.
+  #
+  #   eta_seconds = waiting / (finished in the window / window length)
+  #
+  # "Finished" means the envelope left the queue: delivered (sent, partially
+  # sent, no-op) or failed for good. Both free up the dispatcher, so both
+  # count toward the pace. The estimate covers what is waiting now; when new
+  # changes arrive faster than envelopes finish, backlog_growing is true and
+  # the real finish will be later than the estimate.
+  #
+  # state:
+  #   "caught_up"  - nothing is waiting
+  #   "stalled"    - work is waiting but nothing finished in the window, so
+  #                  there is no pace to estimate from
+  #   "estimating" - eta_seconds and estimated_finish_at are set
+  def self.delivery_eta(waiting:, finished_in_window:, created_in_window:, now:, window_seconds: ETA_WINDOW_SECONDS)
+    waiting = waiting.to_i
+    finished = finished_in_window.to_i
+    created = created_in_window.to_i
+    per_second = finished.to_f / window_seconds
+
+    eta = {
+      "window_seconds" => window_seconds,
+      "finished_in_window" => finished,
+      "created_in_window" => created,
+      "rate_per_minute" => (per_second * 60).round(1),
+      "backlog_growing" => waiting.positive? && created > finished,
+      "eta_seconds" => nil,
+      "estimated_finish_at" => nil
+    }
+
+    if waiting.zero?
+      eta.merge("state" => "caught_up")
+    elsif finished.zero?
+      eta.merge("state" => "stalled")
+    else
+      seconds = (waiting / per_second).ceil
+      eta.merge(
+        "state" => "estimating",
+        "eta_seconds" => seconds,
+        "estimated_finish_at" => (now + seconds.seconds).utc.iso8601
+      )
+    end
   end
 
   # Returns nil until there is a meaningful sample (see FAILURE_RATIO_MIN_SAMPLE).

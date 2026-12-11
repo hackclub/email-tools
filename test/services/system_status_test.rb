@@ -265,4 +265,139 @@ class SystemStatusTest < ActiveSupport::TestCase
     end
     assert_nil snapshot.dig("dispatch", "heartbeat_age_seconds")
   end
+
+  # --- delivery_eta: estimated time to finish the Loops backlog -------------
+
+  test "delivery_eta is caught up when nothing is waiting" do
+    now = Time.utc(2026, 12, 11, 12, 0, 0)
+    eta = SystemStatus.delivery_eta(waiting: 0, finished_in_window: 300, created_in_window: 300, now: now)
+
+    assert_equal "caught_up", eta["state"]
+    assert_nil eta["eta_seconds"]
+    assert_nil eta["estimated_finish_at"]
+    assert_equal 30.0, eta["rate_per_minute"]
+    assert_equal false, eta["backlog_growing"], "Nothing waiting can never be a growing backlog"
+  end
+
+  test "delivery_eta is caught up even when nothing has finished" do
+    eta = SystemStatus.delivery_eta(waiting: 0, finished_in_window: 0, created_in_window: 0, now: Time.current)
+    assert_equal "caught_up", eta["state"]
+  end
+
+  test "delivery_eta is stalled when work waits but nothing finished in the window" do
+    eta = SystemStatus.delivery_eta(waiting: 1_000, finished_in_window: 0, created_in_window: 5, now: Time.current)
+
+    assert_equal "stalled", eta["state"]
+    assert_nil eta["eta_seconds"]
+    assert_nil eta["estimated_finish_at"]
+    assert_equal 0.0, eta["rate_per_minute"]
+    assert_equal true, eta["backlog_growing"]
+  end
+
+  test "delivery_eta divides what is waiting by the pace of the window" do
+    now = Time.utc(2026, 12, 11, 12, 0, 0)
+    # 600 finished in 600s = 1/s; 1,500 waiting = 1,500s
+    eta = SystemStatus.delivery_eta(waiting: 1_500, finished_in_window: 600, created_in_window: 100, now: now)
+
+    assert_equal "estimating", eta["state"]
+    assert_equal 1_500, eta["eta_seconds"]
+    assert_equal "2026-12-11T12:25:00Z", eta["estimated_finish_at"]
+    assert_equal 60.0, eta["rate_per_minute"]
+    assert_equal 600, eta["window_seconds"]
+    assert_equal 600, eta["finished_in_window"]
+    assert_equal 100, eta["created_in_window"]
+    assert_equal false, eta["backlog_growing"]
+  end
+
+  test "delivery_eta rounds partial seconds up" do
+    # 7 finished in 600s; 1 waiting = 85.71s -> 86s
+    eta = SystemStatus.delivery_eta(waiting: 1, finished_in_window: 7, created_in_window: 0, now: Time.current)
+    assert_equal 86, eta["eta_seconds"]
+  end
+
+  test "delivery_eta flags a backlog that grows faster than it drains" do
+    eta = SystemStatus.delivery_eta(waiting: 5_000, finished_in_window: 300, created_in_window: 900, now: Time.current)
+
+    assert_equal "estimating", eta["state"]
+    assert_equal 10_000, eta["eta_seconds"]
+    assert_equal true, eta["backlog_growing"]
+  end
+
+  test "delivery_eta honours a custom window" do
+    eta = SystemStatus.delivery_eta(waiting: 120, finished_in_window: 60, created_in_window: 0,
+                                    now: Time.current, window_seconds: 60)
+    assert_equal 60.0, eta["rate_per_minute"]
+    assert_equal 120, eta["eta_seconds"]
+  end
+
+  test "delivery_eta does not change the verdict" do
+    snap = with(dispatch: { "eta" => SystemStatus.delivery_eta(waiting: 9_999, finished_in_window: 0,
+                                                               created_in_window: 0, now: Time.current) })
+    assert_equal "ok", SystemStatus.verdict_for(snap)
+  end
+
+  test "compute estimates time to finish from envelopes finished in the last 10 minutes" do
+    LoopsOutboxEnvelope.delete_all
+    now = Time.current
+
+    # Finished inside the 10-minute window: 4 delivered + 1 failed = 5 in 600s
+    create_envelope(status: "sent", updated_at: now - 1.minute)
+    create_envelope(status: "sent", updated_at: now - 9.minutes)
+    create_envelope(status: "partially_sent", updated_at: now - 2.minutes)
+    create_envelope(status: "ignored_noop", updated_at: now - 3.minutes)
+    create_envelope(status: "failed", error: { "transient" => false }, updated_at: now - 4.minutes)
+    # Finished in the last hour but outside the window: not part of the pace
+    create_envelope(status: "sent", updated_at: now - 30.minutes)
+    create_envelope(status: "failed", error: { "transient" => false }, updated_at: now - 45.minutes)
+    # Waiting: 3 queued + 1 sending
+    3.times { create_envelope(status: "queued") }
+    create_envelope(status: "sending")
+
+    snapshot = SystemStatus.stub :dead_added_since, 0 do
+      SystemStatus.compute
+    end
+
+    eta = snapshot.dig("dispatch", "eta")
+    assert_equal 4, snapshot.dig("dispatch", "envelopes_waiting")
+    assert_equal 5, snapshot.dig("dispatch", "delivered_last_hour")
+    assert_equal "estimating", eta["state"]
+    assert_equal 5, eta["finished_in_window"]
+    assert_equal 0.5, eta["rate_per_minute"]
+    # 4 waiting / (5 / 600s) = 480s
+    assert_equal 480, eta["eta_seconds"]
+    # All 11 envelopes were created just now, inside the window
+    assert_equal 11, eta["created_in_window"]
+    assert_equal true, eta["backlog_growing"]
+    assert_in_delta (now + 480.seconds).to_i, Time.iso8601(eta["estimated_finish_at"]).to_i, 5
+  ensure
+    LoopsOutboxEnvelope.delete_all
+  end
+
+  test "compute reports caught up when no envelopes are waiting" do
+    LoopsOutboxEnvelope.delete_all
+    create_envelope(status: "sent", updated_at: Time.current - 1.minute)
+
+    snapshot = SystemStatus.stub :dead_added_since, 0 do
+      SystemStatus.compute
+    end
+
+    assert_equal "caught_up", snapshot.dig("dispatch", "eta", "state")
+  ensure
+    LoopsOutboxEnvelope.delete_all
+  end
+
+  test "compute reports stalled when envelopes wait and none finished recently" do
+    LoopsOutboxEnvelope.delete_all
+    2.times { create_envelope(status: "queued") }
+    create_envelope(status: "sent", updated_at: Time.current - 20.minutes)
+
+    snapshot = SystemStatus.stub :dead_added_since, 0 do
+      SystemStatus.compute
+    end
+
+    assert_equal "stalled", snapshot.dig("dispatch", "eta", "state")
+    assert_nil snapshot.dig("dispatch", "eta", "eta_seconds")
+  ensure
+    LoopsOutboxEnvelope.delete_all
+  end
 end

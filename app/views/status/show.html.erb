@@ -58,6 +58,7 @@
       <tr style="border-bottom: 1px solid #eee;"><td style="padding: 4px;">Median delivery time</td><td style="padding: 4px;"><%= @status.dig("dispatch", "median_delivery_seconds") || "&ndash;".html_safe %>s</td></tr>
       <tr style="border-bottom: 1px solid #eee;"><td style="padding: 4px;">p95 delivery time</td><td style="padding: 4px;"><%= @status.dig("dispatch", "p95_delivery_seconds") || "&ndash;".html_safe %>s</td></tr>
       <tr style="border-bottom: 1px solid #eee;"><td style="padding: 4px;">Waiting to deliver</td><td style="padding: 4px;"><%= @status.dig("dispatch", "envelopes_waiting") %> (oldest <%= @status.dig("dispatch", "oldest_waiting_seconds") %>s)</td></tr>
+      <tr style="border-bottom: 1px solid #eee;"><td style="padding: 4px;">Estimated time to finish</td><td style="padding: 4px;" id="delivery-eta"><%= delivery_eta_text(@status.dig("dispatch", "eta")) %></td></tr>
     </table>
 
     <h2 style="font-size: 18px;">Workers</h2>
