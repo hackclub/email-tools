@@ -598,4 +598,68 @@ class AuthControllerTest < ActionDispatch::IntegrationTest
 
     assert_redirected_to profile_edit_path
   end
+
+  test "sign-in code is filtered from the logs" do
+    post auth_otp_request_path, params: { email: @email }
+
+    logs = capture_logs do
+      post auth_otp_verify_path, params: { code: "made-up-code", languageCode: "en" }
+    end
+
+    assert_redirected_to auth_otp_verify_path
+    assert_code_filtered logs
+  end
+
+  test "email change code is filtered from the logs" do
+    post auth_otp_request_path, params: { email: @email }
+    AuthenticationService.stub(:verify_otp, true) do
+      post auth_otp_verify_path, params: { code: "first-code" }
+    end
+
+    new_email = "log-filter-#{SecureRandom.hex(4)}@example.com"
+    post auth_change_email_request_path, params: { email: new_email }
+    assert_equal new_email, session[:change_email_to]
+
+    logs = capture_logs do
+      post auth_otp_verify_path, params: { code: "made-up-code", languageCode: "en" }
+    end
+
+    assert_redirected_to auth_otp_verify_path
+    assert_code_filtered logs
+  ensure
+    if new_email
+      new_email_normalized = EmailNormalizer.normalize(new_email)
+      REDIS_FOR_RATE_LIMITING.del("rate:otp:#{new_email_normalized}")
+      OtpVerification.where(email_normalized: new_email_normalized).delete_all
+    end
+  end
+
+  test "sign-in code in a query string is filtered from the logs" do
+    logs = capture_logs do
+      get auth_otp_verify_path(code: "made-up-code", languageCode: "en")
+    end
+
+    assert_match(/Started GET .*code=\[FILTERED\]/, logs)
+    assert_code_filtered logs
+  end
+
+  private
+
+  # Everything Rails logs during the block, at debug level.
+  def capture_logs
+    output = StringIO.new
+    logger = ActiveSupport::Logger.new(output, level: :debug)
+    Rails.logger.broadcast_to(logger)
+    yield
+    output.string
+  ensure
+    Rails.logger.stop_broadcasting_to(logger)
+  end
+
+  def assert_code_filtered(logs)
+    parameters = logs.lines.grep(/Parameters:/).join
+    assert_match(/"code" ?=> ?"\[FILTERED\]"/, parameters)
+    assert_match(/"languageCode" ?=> ?"en"/, parameters)
+    assert_not_includes logs, "made-up-code"
+  end
 end
